@@ -1,140 +1,117 @@
-# DAG Inspection & Lineage Tools Guide
+# DAG Lineage Tools — Quick Guide
 
-This guide is designed for the Data & Analytics Engineering team at Foot Locker to help you statically inspect, query, and visualize Apache Airflow DAG structures, task actions (Databricks JAR/Notebook, dbt jobs), and cross-DAG dependencies.
-
-All tools are located inside the `tools/` directory.
+All tools live in `tools/`. Run from that directory.
 
 ---
 
-## 🏛️ Tool Overview & Flow
+## Setup (one-time)
 
-The codebase works in a three-stage pipeline to inspect the Airflow ecosystem without running an Airflow server:
-
-```mermaid
-graph TD
-    A[dags/*.py] -->|1. Extract| B(tools/dag_extractor.py)
-    C[variables/*.json] -->|Read Variable JSON| B
-    B -->|Produces| D[tools/dag_lineage.json]
-    D -->|2. Query CLI| E(tools/dag_query.py)
-    D -->|3. Visualize HTML| F(tools/dag_visualizer.py)
-    F -->|Saves| G[output/&lt;dag_id&gt;/&lt;dag_id&gt;.html]
-```
-
-1. **Extraction**: `dag_extractor.py` statically parses ASTs and compiles metadata into `dag_lineage.json`.
-2. **Querying**: `dag_query.py` acts as a fast command-line analyzer to query blast radius, cycles, tags, or paths.
-3. **Visualization**: `dag_visualizer.py` generates interactive D3/Dagre HTML dependency charts organized into dedicated folders.
-
----
-
-## 1. Lineage Extractor (`dag_extractor.py`)
-
-Statically parses every Airflow DAG file using Python Abstract Syntax Trees (AST) to construct a complete, re-drawable lineage graph.
-
-### What it extracts:
-- **DAG Skeletons**: Tasks, operators, and task-to-task execution flow (`>>`, `<<`, `set_downstream`, `chain()`, etc.).
-- **Task Actions**: Spark JAR files, Main Classes, Job Params for Databricks tasks, and Job IDs for dbt Cloud jobs.
-- **Cross-DAG Lineage**: Inter-DAG coordinates mapped from `ExternalTaskSensor`, `TriggerDagRunOperator`, and shared execution time Variables tracked under `variables/*.json`.
-
-### Commands
 ```bash
-# Standard extraction (writes tools/dag_lineage.json)
-python tools/dag_extractor.py
-
-# Custom directory or output pathways
-python tools/dag_extractor.py --dag-dir dags/ --var-dir variables/ --output tools/dag_lineage.json
-
-# Only output files silently (no stdout tables)
-python tools/dag_extractor.py --quiet
+# Extract lineage from DAG files (produces dag_lineage.json)
+python dag_extractor.py
 ```
 
 ---
 
-## 2. Lineage Query CLI (`dag_query.py`)
+## Query CLI (`dag_query.py`)
 
-A rich CLI providing instant graph-theoretic stats, search interfaces, shortest path finders, and blast radius analyses on `tools/dag_lineage.json`.
+### Explore a DAG
 
-### General CLI usage:
-```bash
-# Summary list of parsed DAGs, tasks, and lineage sizes
-python tools/dag_query.py summary
+| Command | What it does |
+|---------|--------------|
+| `python dag_query.py show <dag>` | Full info: tasks, schedule, upstream/downstream |
+| `python dag_query.py tasks <dag>` | List tasks and operators |
+| `python dag_query.py intra <dag>` | Task-to-task execution order |
 
-# Detail check of a specific DAG, its tasks, and direct upstream/downstream links
-python tools/dag_query.py show process_inventory_daily
-```
+### Trace dependencies
 
-### Impact & Blast Radius Queries (Critical for Migration & Deployment)
-```bash
-# See ALL direct + transitive downstream DAGs impacted by a change to a DAG (blast radius)
-python tools/dag_query.py impact process_inventory_daily
+| Command | What it does |
+|---------|--------------|
+| `python dag_query.py upstream <dag> --all` | Everything this DAG waits for (transitive) |
+| `python dag_query.py downstream <dag> --all` | Everything triggered after this DAG (transitive) |
+| `python dag_query.py impact <dag>` | Blast radius — all downstream DAGs affected |
+| `python dag_query.py depends <dag>` | Full dependency chain upstream |
+| `python dag_query.py path <from> <to>` | Shortest route between two DAGs |
 
-# See ALL direct + transitive upstream DAGs this DAG depends on (critical path)
-python tools/dag_query.py depends process_inventory_daily
+### See the big picture
 
-# Trace the sequence of dependencies connecting two DAGs
-python tools/dag_query.py path ingestion_adobe_hourly_us process_inventory_daily
-```
+| Command | What it does |
+|---------|--------------|
+| `python dag_query.py ecosystem` | **Full ecosystem** — all families, lineage trees, edges |
+| `python dag_query.py ecosystem --no-orphans` | Same but skip isolated DAGs |
+| `python dag_query.py ecosystem --no-edges` | Same but skip edge detail list |
+| `python dag_query.py summary` | High-level stats (counts, chains) |
+| `python dag_query.py roots` | Pipeline entry points (no upstream) |
+| `python dag_query.py leaves` | Pipeline terminals (no downstream) |
+| `python dag_query.py orphans` | DAGs with zero inter-DAG links |
+| `python dag_query.py hubs --top 10` | Most-connected DAGs |
+| `python dag_query.py chains --top 10` | Longest dependency chains |
+| `python dag_query.py cycles` | Detect circular dependencies |
 
-### Structural Auditing Commands
-```bash
-# Find pipelines that are entry points (no upstream DAGs)
-python tools/dag_query.py roots
+### Search & filter
 
-# Find pipeline terminal endpoints (no downstream DAGs)
-python tools/dag_query.py leaves
+| Command | What it does |
+|---------|--------------|
+| `python dag_query.py find-dag <pattern>` | DAGs matching a name pattern |
+| `python dag_query.py find-task <pattern>` | DAGs containing a matching task |
+| `python dag_query.py operator <name>` | DAGs using a specific operator DatabricksSubmitRunOperator |
+| `python dag_query.py tag <tag>` | DAGs with a given tag |
+| `python dag_query.py schedule <pattern>` | DAGs matching a schedule pattern |
+| `python dag_query.py mechanism <name>` | Edges by type (ExternalTaskSensor, etc.) |
 
-# Pinpoint cycles in the cross-DAG dependencies (should be empty for DAGs)
-python tools/dag_query.py cycles
+### Other
 
-# Discover most-connected pipeline "hubs" (top in+out degree)
-python tools/dag_query.py hubs --top 10
-```
+| Command | What it does |
+|---------|--------------|
+| `python dag_query.py external` | DAGs referenced but not in repo |
+| `python dag_query.py unresolved` | Cross-DAG refs with dynamic IDs |
+| `python dag_query.py errors` | Files that failed to parse |
+| `python dag_query.py export-mermaid <dag> --depth 2` | Mermaid diagram of neighborhood |
+| `python dag_query.py export-dot --out graph.dot` | Graphviz DOT of all edges |
 
-### Filtering & Finding Scripts
-```bash
-# Search for DAGs whose IDs match a regex/substring
-python tools/dag_query.py find-dag "daily"
-
-# Search for any DAG containing a task whose ID matches a substring
-python tools/dag_query.py find-task "slack"
-
-# Find all DAGs or tasks utilizing a specific Operator (e.g., DatabricksSubmitRunOperator)
-python tools/dag_query.py operator "DatabricksSubmitRunOperator"
-```
-
----
-
-## 3. DAG Interactive Visualizer (`dag_visualizer.py`)
-
-Translates the lineage data into a rich, self-contained HTML page modeled on Airflow's native graph view. It overlays the *external DAG family* on top of standard intra-DAG dependencies.
-
-### Features:
-- Fully interactive (zooms, pans, and hovers show detailed task tooltips).
-- Automatically aggregates and anchors cross-DAG triggers and sensors to the precise tasks initiating them.
-- **Dedicated Folders**: Saves everything in a clean structure under `output/<dag_name>/`.
-
-### Commands
-```bash
-# Render full context family (both upstream and downstream neighbors)
-python tools/dag_visualizer.py process_inventory_daily
-# Saves rendering to: output/process_inventory_daily/process_inventory_daily.html
-
-# Render upstream-only connections
-python tools/dag_visualizer.py process_inventory_daily -u
-# Saves rendering to: output/process_inventory_daily/process_inventory_daily.html
-
-# Render with a customized output filename inside the DAG's folder structure
-python tools/dag_visualizer.py process_inventory_daily -o graph.html
-# Saves rendering to: output/process_inventory_daily/graph.html
-```
+> Add `--json` to any command for machine-readable output.
 
 ---
 
-## 🔑 Quick Reference: Visual Legend
+## Visualizer (`dag_visualizer.py`)
 
-In the visual graphs:
-- **Databricks Orange Swatch** (`#ff7043`): Databricks / Spark tasks.
-- **dbt Green Swatch** (`#26a69a`): dbt transformations.
-- **Sensor Blue Swatch** (`#42a5f5`): Waiting sensors (`ExternalTaskSensor`).
-- **Trigger Purple Swatch** (`#ab47bc`): Trigger operators (`TriggerDagRunOperator`).
-- **Dashed Edge**: DAG-level dependency blocks (affects scheduling sequence, not individual tasks).
-- **Solid Edge**: Dedicated, task-anchored dependency block.
+### Single DAG view
+
+```bash
+# Full family (upstream + downstream)
+python dag_visualizer.py process_inventory_daily -o
+
+# Upstream only
+python dag_visualizer.py process_inventory_daily -u -o
+
+# Downstream only
+python dag_visualizer.py process_inventory_daily -d -o
+```
+
+Output goes to `output/<dag_id>/<dag_id>.html`. Add `-o` to auto-open in browser.
+
+### Ecosystem view (all DAGs)
+
+```bash
+# Render complete ecosystem — all DAGs, all families, all edges
+python dag_visualizer.py --ecosystem -o
+```
+
+Output: `output/_ecosystem/ecosystem.html`
+
+Features: family filter dropdown, live search, zoom/pan, hover tooltips with schedule & connection counts.
+
+---
+
+## Color legend (in visualizations)
+
+| Color | Meaning |
+|-------|---------|
+| Orange | Databricks / Spark |
+| Teal | dbt Cloud |
+| Blue | Sensors (wait) |
+| Purple | Trigger DAG run |
+| Yellow | Python / other |
+| Grey | External DAG |
+
+Edge styles: **solid** = task-anchored dependency, **dashed** = DAG-level gate.

@@ -170,6 +170,15 @@ class FileLineageExtractor(ast.NodeVisitor):
         self._var_obj: dict[str, Any] = {}
         # list_name -> [task_id, ...] (lists that accumulate task instances via .append())
         self._task_lists: dict[str, list[str]] = {}
+        # Custom sensor classes defined in this file that create cross-DAG deps.
+        # class_name -> {"dag_id_param": str, "task_id_param": str|None,
+        #                "default_dag_id": str|None, "default_task_id": str|None}
+        self._custom_sensors: dict[str, dict[str, Any]] = {}
+        # function_name -> task_id (for python_callable -> task resolution)
+        self._callable_to_task: dict[str, str] = {}
+        # var_name -> task_id that produces/consumes it (store-time variables)
+        self._produced_var_tasks: dict[str, str | None] = {}
+        self._consumed_var_tasks: dict[str, str | None] = {}
 
     # -- public ------------------------------------------------------------- #
 
@@ -180,6 +189,8 @@ class FileLineageExtractor(ast.NodeVisitor):
         except (SyntaxError, UnicodeDecodeError, OSError) as exc:
             return {"file": self.filename, "error": f"{type(exc).__name__}: {exc}"}
 
+        # Pass 0: detect custom sensor classes with cross-DAG dependencies
+        self._collect_custom_sensors(tree)
         # Pass 1: resolve module-level variables + var->task map
         self._collect_assignments(tree)
         # Pass 2: store-time Variable producers / consumers
@@ -195,7 +206,76 @@ class FileLineageExtractor(ast.NodeVisitor):
             "cross_refs": self.cross_refs,
             "produced_vars": sorted(set(self.produced_vars)),
             "consumed_vars": sorted(set(self.consumed_vars)),
+            "produced_var_tasks": self._produced_var_tasks,
+            "consumed_var_tasks": self._consumed_var_tasks,
         }
+
+    # -- pass 0: custom sensor class detection ------------------------------- #
+
+    def _collect_custom_sensors(self, tree: ast.Module) -> None:
+        """Detect class definitions that extend a Sensor base and have dag_id-like __init__ params.
+
+        Pattern detected:
+            class FooSensor(BaseSensorOperator):
+                def __init__(self, pm_dag_id="some_dag", pm_task_id="some_task", **kwargs):
+                    ...
+                    self.pm_dag_id = pm_dag_id
+
+        This records FooSensor so that instantiations like FooSensor(task_id=...)
+        produce a cross-DAG upstream reference.
+        """
+        SENSOR_BASES = {"BaseSensorOperator", "BaseSensor"}
+
+        for node in ast.iter_child_nodes(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            # Check if the class extends a sensor base (or has "Sensor" in name)
+            is_sensor = any(
+                (isinstance(b, ast.Name) and b.id in SENSOR_BASES)
+                or (isinstance(b, ast.Attribute) and b.attr in SENSOR_BASES)
+                for b in node.bases
+            ) or "Sensor" in node.name
+
+            if not is_sensor:
+                continue
+
+            # Look for __init__ and find *dag_id* parameters with defaults
+            for item in node.body:
+                if not (isinstance(item, ast.FunctionDef) and item.name == "__init__"):
+                    continue
+                args = item.args
+                # Pair up params with defaults (defaults align to the right of args)
+                all_args = args.posonlyargs + args.args
+                n_defaults = len(args.defaults)
+                defaults_padded = [None] * (len(all_args) - n_defaults) + list(args.defaults)
+
+                dag_id_param = None
+                default_dag_id = None
+                task_id_param = None
+                default_task_id = None
+
+                for arg, default in zip(all_args, defaults_padded):
+                    name = arg.arg
+                    if name == "self":
+                        continue
+                    if "dag_id" in name and name != "task_id":
+                        dag_id_param = name
+                        if default is not None:
+                            default_dag_id = literal_str(default)
+                    elif "task_id" in name and name != "task_id":
+                        # e.g. pm_task_id, external_task_id — NOT the Airflow task_id
+                        task_id_param = name
+                        if default is not None:
+                            default_task_id = literal_str(default)
+
+                if dag_id_param:
+                    self._custom_sensors[node.name] = {
+                        "dag_id_param": dag_id_param,
+                        "task_id_param": task_id_param,
+                        "default_dag_id": default_dag_id,
+                        "default_task_id": default_task_id,
+                    }
+                break  # only need __init__
 
     # -- pass 1: assignments ------------------------------------------------ #
 
@@ -230,6 +310,10 @@ class FileLineageExtractor(ast.NodeVisitor):
                     tid, _dyn = self._call_task_id(node.value)
                     if tid:
                         self._var_to_task[name] = tid
+                        # Track python_callable -> task_id for PythonOperator-like tasks
+                        callable_kw = self._kwarg(node.value, "python_callable")
+                        if callable_kw is not None and isinstance(callable_kw, ast.Name):
+                            self._callable_to_task[callable_kw.id] = tid
             # Try to resolve conditional assignments
             for name, branches in conditional_assigns.items():
                 if name not in self._var_obj:
@@ -237,6 +321,17 @@ class FileLineageExtractor(ast.NodeVisitor):
                     if resolved is not _UNRESOLVED:
                         self._var_obj[name] = resolved
                         changed = True
+                # Also resolve _var_to_task from conditional operator assignments
+                if name not in self._var_to_task:
+                    call_node = self._resolve_conditional_call(branches)
+                    if call_node is not None:
+                        tid, _dyn = self._call_task_id(call_node)
+                        if tid:
+                            self._var_to_task[name] = tid
+                            changed = True
+                            callable_kw = self._kwarg(call_node, "python_callable")
+                            if callable_kw is not None and isinstance(callable_kw, ast.Name):
+                                self._callable_to_task[callable_kw.id] = tid
             if not changed:
                 break
 
@@ -350,6 +445,23 @@ class FileLineageExtractor(ast.NodeVisitor):
                 return self._resolve_value(value_expr)
         return _UNRESOLVED
 
+    def _resolve_conditional_call(self, branches: list[tuple[ast.expr | None, ast.expr]]) -> ast.Call | None:
+        """Evaluate conditions and return the Call AST node from the matching branch.
+
+        Used for operator assignments inside if/else blocks where the value is
+        an operator instantiation (e.g. DatabricksSubmitRunOperator(task_id=...)).
+        """
+        for cond, value_expr in branches:
+            if cond is None:
+                # else branch
+                return value_expr if isinstance(value_expr, ast.Call) else None
+            cond_val = self._resolve_value(cond)
+            if cond_val is _UNRESOLVED:
+                return None
+            if cond_val:
+                return value_expr if isinstance(value_expr, ast.Call) else None
+        return None
+
     # -- pass 2: store-time variables --------------------------------------- #
 
     def _collect_store_time_variables(self, tree: ast.Module) -> None:
@@ -358,16 +470,57 @@ class FileLineageExtractor(ast.NodeVisitor):
         # f-string fragments (e.g. the trailing "_ExecutionTime" of an f-string)
         # are not real variable names — collect and exclude them.
         fstring_fragments: set[str] = set()
+        # Track which function each Variable.set/get is inside
+        # var_name -> function_name (or None if at module level)
+        produced_in_func: dict[str, str | None] = {}
+        consumed_in_func: dict[str, str | None] = {}
+
         for node in ast.walk(tree):
             if isinstance(node, ast.JoinedStr):
                 for value in node.values:
                     if isinstance(value, ast.Constant) and isinstance(value.value, str):
                         fstring_fragments.add(value.value)
-            if isinstance(node, ast.Call):
-                if self._call_name(node) == "Variable.set" and node.args:
-                    s = self._resolve_str(node.args[0])
-                    if s:
-                        produced.add(s)
+
+        # Walk function definitions to find Variable.set/get inside them
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                func_name = node.name
+                for child in ast.walk(node):
+                    if isinstance(child, ast.Call):
+                        if self._call_name(child) == "Variable.set" and child.args:
+                            s = self._resolve_str(child.args[0])
+                            if not s and len(child.args) >= 1:
+                                # Try resolving default kwarg value (e.g. var_key="X")
+                                s = self._resolve_func_default_arg(tree, func_name, child.args[0])
+                            if s:
+                                produced.add(s)
+                                produced_in_func[s] = func_name
+                        if self._call_name(child) == "Variable.get" and child.args:
+                            s = self._resolve_str(child.args[0])
+                            if s:
+                                low = s.lower()
+                                if low.endswith("executiontime") or low.endswith("completiontime"):
+                                    exec_strings.add(s)
+                                    consumed_in_func.setdefault(s, func_name)
+
+        # Also scan module-level Variable.set calls (not in any function)
+        func_nodes: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                func_nodes.add(id(node))
+        for node in ast.iter_child_nodes(tree):
+            if id(node) in func_nodes:
+                continue
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call):
+                    if self._call_name(child) == "Variable.set" and child.args:
+                        s = self._resolve_str(child.args[0])
+                        if s and s not in produced:
+                            produced.add(s)
+                            produced_in_func[s] = None
+
+        # Scan for bare execution-time string constants (consumed references)
+        for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 low = node.value.lower()
                 if low.endswith("executiontime") or low.endswith("completiontime"):
@@ -385,6 +538,31 @@ class FileLineageExtractor(ast.NodeVisitor):
         self.consumed_vars = sorted(
             v for v in (exec_strings - produced) if is_real_var(v)
         )
+
+        # Resolve function names to task_ids (requires Pass 1 to have run first)
+        for var in self.produced_vars:
+            func = produced_in_func.get(var)
+            self._produced_var_tasks[var] = self._callable_to_task.get(func) if func else None
+        for var in self.consumed_vars:
+            func = consumed_in_func.get(var)
+            self._consumed_var_tasks[var] = self._callable_to_task.get(func) if func else None
+
+    def _resolve_func_default_arg(self, tree: ast.Module, func_name: str, arg_node: ast.expr) -> str | None:
+        """If arg_node is a Name referencing a function parameter with a default, resolve it."""
+        if not isinstance(arg_node, ast.Name):
+            return None
+        param_name = arg_node.id
+        # Find the function and check its default values
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == func_name:
+                all_args = node.args.posonlyargs + node.args.args
+                n_defaults = len(node.args.defaults)
+                defaults_padded = [None] * (len(all_args) - n_defaults) + list(node.args.defaults)
+                for arg, default in zip(all_args, defaults_padded):
+                    if arg.arg == param_name and default is not None:
+                        return self._resolve_str(default)
+                break
+        return None
 
     # -- pass 3: visitors --------------------------------------------------- #
 
@@ -621,6 +799,35 @@ class FileLineageExtractor(ast.NodeVisitor):
                 "target_dag": resolved,
                 "target_task": None,
                 "raw_expr": unparse(trig_dag),
+                "resolved": resolved is not None,
+            })
+
+        elif short in self._custom_sensors:
+            # Custom sensor class with a dag_id-like parameter (e.g. ProductMasterSensor)
+            info = self._custom_sensors[short]
+            dag_id_param = info["dag_id_param"]
+            task_id_param = info.get("task_id_param")
+
+            # Try kwarg at instantiation, fall back to class default
+            ext_dag_node = self._kwarg(node, dag_id_param)
+            if ext_dag_node is not None:
+                resolved = self._resolve_str(ext_dag_node)
+            else:
+                resolved = info.get("default_dag_id")
+
+            ext_task_node = self._kwarg(node, task_id_param) if task_id_param else None
+            if ext_task_node is not None:
+                resolved_task = self._resolve_str(ext_task_node)
+            else:
+                resolved_task = info.get("default_task_id")
+
+            self.cross_refs.append({
+                "task_id": task_id,
+                "mechanism": "CustomSensor",
+                "direction": "upstream",
+                "target_dag": resolved,
+                "target_task": resolved_task,
+                "raw_expr": unparse(ext_dag_node) if ext_dag_node else resolved,
                 "resolved": resolved is not None,
             })
 
@@ -924,6 +1131,10 @@ def build_lineage(dag_dir: str, var_dir: str) -> dict[str, Any]:
     var_producers: dict[str, list[str]] = {}
     # dag_id -> consumed store-time variables
     dag_consumed: dict[str, list[str]] = {}
+    # variable_name -> task_id in producer DAG that calls Variable.set()
+    var_producer_tasks: dict[str, str | None] = {}
+    # (dag_id, variable_name) -> task_id in consumer DAG that reads the variable
+    var_consumer_tasks: dict[tuple[str, str], str | None] = {}
 
     for fp in py_files:
         result = FileLineageExtractor(str(fp), var_json).extract()
@@ -980,7 +1191,16 @@ def build_lineage(dag_dir: str, var_dir: str) -> dict[str, Any]:
 
             for var in result["produced_vars"]:
                 var_producers.setdefault(var, []).append(dag_id)
+                # Track which task in this DAG produces the variable
+                task_id_for_var = result.get("produced_var_tasks", {}).get(var)
+                if task_id_for_var:
+                    var_producer_tasks[var] = task_id_for_var
             dag_consumed[dag_id] = result["consumed_vars"]
+            # Track which task in this DAG consumes each variable
+            for var in result["consumed_vars"]:
+                task_id_for_var = result.get("consumed_var_tasks", {}).get(var)
+                if task_id_for_var:
+                    var_consumer_tasks[(dag_id, var)] = task_id_for_var
 
             dags[dag_id] = {
                 "dag_id": dag_id,
@@ -1007,8 +1227,8 @@ def build_lineage(dag_dir: str, var_dir: str) -> dict[str, Any]:
                         "to_dag": consumer_dag,
                         "mechanism": "execution_time_variable",
                         "via_variable": var,
-                        "via_task": None,
-                        "from_task": None,
+                        "via_task": var_consumer_tasks.get((consumer_dag, var)),
+                        "from_task": var_producer_tasks.get(var),
                     })
 
     # Deduplicate edges

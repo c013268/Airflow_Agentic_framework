@@ -142,6 +142,69 @@ class LineageGraph:
         build(dst, [])
         return paths
 
+    def connected_components(self) -> list[set[str]]:
+        """Find connected components treating the inter-DAG graph as undirected."""
+        visited: set[str] = set()
+        components: list[set[str]] = []
+        all_n = self.all_nodes()
+        for start in sorted(all_n):
+            if start in visited:
+                continue
+            comp: set[str] = set()
+            q = deque([start])
+            while q:
+                n = q.popleft()
+                if n in comp:
+                    continue
+                comp.add(n)
+                # Both directions (undirected connectivity)
+                q.extend(self.out.get(n, set()) - comp)
+                q.extend(self.inc.get(n, set()) - comp)
+            visited |= comp
+            components.append(comp)
+        # Sort components largest first
+        components.sort(key=lambda c: (-len(c), min(c)))
+        return components
+
+    def family_tree(self, nodes: set[str]) -> list[str]:
+        """Build a top-down textual tree for a set of connected DAGs."""
+        # Find roots within this component (no upstream within component)
+        roots = sorted(n for n in nodes if not (self.inc.get(n, set()) & nodes))
+        if not roots:
+            # Cycle-only component: pick alphabetically first
+            roots = [min(nodes)]
+
+        lines: list[str] = []
+        visited: set[str] = set()
+
+        def walk(node: str, prefix: str, is_last: bool, depth: int) -> None:
+            connector = "`-- " if is_last else "|-- "
+            if depth == 0:
+                lines.append(node)
+            else:
+                lines.append(f"{prefix}{connector}{node}")
+
+            if node in visited:
+                # Already expanded -- mark to avoid infinite recursion in cycles
+                children = sorted(self.out.get(node, set()) & nodes)
+                if children:
+                    child_prefix = prefix + ("    " if is_last else "|   ")
+                    lines.append(f"{child_prefix}(... see above ...)")
+                return
+            visited.add(node)
+
+            children = sorted(self.out.get(node, set()) & nodes)
+            child_prefix = prefix + ("    " if is_last else "|   ") if depth > 0 else ""
+            for i, child in enumerate(children):
+                walk(child, child_prefix, i == len(children) - 1, depth + 1)
+
+        for i, root in enumerate(roots):
+            if i > 0:
+                lines.append("")
+            walk(root, "", True, 0)
+
+        return lines
+
     def detect_cycles(self) -> list[list[str]]:
         """Return simple cycles found via DFS (each cycle once, best-effort)."""
         color: dict[str, int] = {}  # 0=unseen,1=in-stack,2=done
@@ -491,6 +554,135 @@ def cmd_export_dot(g: LineageGraph, a: argparse.Namespace) -> None:
         print(dot)
 
 
+def cmd_ecosystem(g: LineageGraph, a: argparse.Namespace) -> None:
+    """Full ecosystem view — all DAG families with complete lineage trees."""
+    components = g.connected_components()
+
+    # Identify orphans (single-node components with no edges)
+    connected_nodes = {e["from_dag"] for e in g.edges} | {e["to_dag"] for e in g.edges}
+    orphans = sorted(d for d in g.dags if d not in connected_nodes)
+
+    # Build family details
+    families = []
+    for comp in components:
+        if len(comp) == 1 and min(comp) in orphans:
+            continue  # Skip orphans — listed separately
+        roots = sorted(n for n in comp if not (g.inc.get(n, set()) & comp))
+        leaves = sorted(n for n in comp if not (g.out.get(n, set()) & comp))
+        intermediates = sorted(comp - set(roots) - set(leaves))
+        edge_count = sum(1 for e in g.edges
+                         if e["from_dag"] in comp and e["to_dag"] in comp)
+        # Longest chain within this family
+        max_depth = 0
+        for r in roots:
+            depth = _bfs_depth(g, r, comp)
+            max_depth = max(max_depth, depth)
+
+        families.append({
+            "family_id": len(families) + 1,
+            "size": len(comp),
+            "depth": max_depth,
+            "edges": edge_count,
+            "roots": roots,
+            "leaves": leaves,
+            "intermediates": intermediates,
+            "all_dags": sorted(comp),
+        })
+
+    if a.json:
+        emit({
+            "ecosystem_summary": {
+                "total_dags": len(g.dags),
+                "connected_dags": len(connected_nodes & set(g.dags.keys())),
+                "orphan_dags": len(orphans),
+                "families": len(families),
+                "external_refs": len(g.external),
+            },
+            "families": families,
+            "orphans": orphans,
+        }, True)
+        return
+
+    # Pretty text output
+    print("=" * 70)
+    print("  DAG ECOSYSTEM - Complete Lineage Overview")
+    print("=" * 70)
+    print()
+    print(f"  Total DAGs defined:    {len(g.dags)}")
+    print(f"  Connected DAGs:        {len(connected_nodes & set(g.dags.keys()))}")
+    print(f"  Orphan DAGs:           {len(orphans)}")
+    print(f"  DAG Families:          {len(families)}")
+    print(f"  External references:   {len(g.external)}")
+    print(f"  Total inter-DAG edges: {len(g.edges)}")
+    print()
+
+    for fam in families:
+        print("-" * 70)
+        print(f"  FAMILY #{fam['family_id']}  |  {fam['size']} DAGs  |  "
+              f"depth {fam['depth']}  |  {fam['edges']} edges")
+        print("-" * 70)
+        print(f"  Roots:         {', '.join(fam['roots']) or '(none - cycle)'}")
+        print(f"  Leaves:        {', '.join(fam['leaves']) or '(none - cycle)'}")
+        if fam['intermediates']:
+            print(f"  Intermediates: {', '.join(fam['intermediates'])}")
+        print()
+        print("  Lineage Tree:")
+        tree_lines = g.family_tree(set(fam["all_dags"]))
+        for line in tree_lines:
+            print(f"    {line}")
+        print()
+
+        # Show edge details for this family
+        fam_edges = [e for e in g.edges
+                     if e["from_dag"] in set(fam["all_dags"])
+                     and e["to_dag"] in set(fam["all_dags"])]
+        if fam_edges and not a.no_edges:
+            print("  Edge Details:")
+            for e in fam_edges:
+                via = e.get("via_task") or e.get("via_variable") or "?"
+                print(f"    {e['from_dag']}  ->  {e['to_dag']}"
+                      f"   [{e['mechanism']} via {via}]")
+            print()
+
+    if orphans and not a.no_orphans:
+        print("-" * 70)
+        print(f"  ORPHAN DAGs ({len(orphans)}) - no inter-DAG dependencies")
+        print("-" * 70)
+        for o in orphans:
+            sched = g.dags[o]["schedule_interval"] if o in g.dags else "?"
+            tags = ", ".join(g.dags[o]["tags"]) if o in g.dags else ""
+            print(f"    {o}  [{sched}]" + (f"  tags: {tags}" if tags else ""))
+        print()
+
+    if g.external:
+        print("-" * 70)
+        print(f"  EXTERNAL REFERENCES ({len(g.external)}) - not defined in repo")
+        print("-" * 70)
+        for ext in sorted(g.external):
+            # Show which DAGs reference this external one
+            referrers = sorted(n for n in g.all_nodes()
+                               if ext in g.direct_downstream(n) or ext in g.direct_upstream(n))
+            print(f"    {ext}  <- referenced by: {', '.join(referrers)}")
+        print()
+
+    print("=" * 70)
+
+
+def _bfs_depth(g: LineageGraph, start: str, within: set[str]) -> int:
+    """BFS depth from start within a set of nodes."""
+    visited = {start}
+    q = deque([(start, 0)])
+    max_d = 0
+    while q:
+        n, d = q.popleft()
+        max_d = max(max_d, d)
+        for child in g.out.get(n, set()) & within:
+            if child not in visited:
+                visited.add(child)
+                q.append((child, d + 1))
+    return max_d
+
+
 # --------------------------------------------------------------------------- #
 # CLI wiring
 # --------------------------------------------------------------------------- #
@@ -545,6 +737,9 @@ def build_parser() -> argparse.ArgumentParser:
     add("errors", cmd_errors)
     add("export-mermaid", cmd_export_mermaid, A("dag"), A("--depth", type=int, default=1))
     add("export-dot", cmd_export_dot, A("--out", default=None))
+    add("ecosystem", cmd_ecosystem,
+        A("--no-edges", action="store_true", help="hide edge details"),
+        A("--no-orphans", action="store_true", help="hide orphan DAGs list"))
     return p
 
 
