@@ -1,0 +1,17 @@
+================================================================
+DAG LINEAGE EXTRACTION REPORT  (schema v3.0)
+================================================================
+  Variables loaded .......... 1974
+  Files scanned ............. 568
+  DAGs defined .............. 566
+  Total tasks ............... 7079
+  Databricks JAR tasks ...... 1845
+  Intra-DAG edges ........... 8172
+  Inter-DAG edges ........... 236
+      - ExternalTaskSensor ........ 81
+      - TriggerDagRunOperator ........ 78
+      - execution_time_variable ........ 77
+  External DAGs referenced .. 3
+  Unresolved cross-refs ..... 0
+  Files with errors ......... 0
+================================================================

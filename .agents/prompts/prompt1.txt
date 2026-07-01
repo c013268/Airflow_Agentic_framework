@@ -1,0 +1,71 @@
+OK, we have worked on this. But it's not fully working yet.
+I will give you a step-by-step approach.
+
+---
+
+DECIDING THE CODE:
+
+1. Let's take 4–5 DAGs and observe them.
+
+2. My recommendation is: dbt_dom_global_daily, dbx_dom_global_daily,
+   process_inventory_daily, and their dependent DAGs.
+
+   One thing — check for vars. For every DAG there is a "read JSON" pattern.
+   Example:
+       process_inventory_daily_json = Variable.get(
+           "process_inventory_daily_json", deserialize_json=True
+       )
+   For some DAGs it may read multiple JSONs.
+   Those JSONs are available in the vars folder.
+
+3. Observe how they resolve the vars from JSON, and try to substitute them
+   to get the original DAG IDs for proper external DAG dependencies.
+
+4. While observing the DAGs, note the important points and patterns.
+   We are going to derive a complete lineage of Airflow.
+
+5. At the end, I need the complete skeleton of each DAG in the output graph.
+
+6. Design the output graph in such a way that we can also re-draw the exact
+   internal lineage of the respective DAG using the graph output.
+
+7. Main focus: if a DAG uses any Databricks operator, at most it will have a
+   JAR file behind it. We call the JAR in Databricks using its main class.
+   So don't stop at just the task — I also want what that task will do
+   (i.e., the main class / JAR reference).
+
+---
+
+PROCEDURE:
+
+1. It's a multi-step process — don't rush. Implement the requirements one by
+   one. First, decide the best structure for the DAG in the output graph so
+   it can be consumed by anything.
+
+2. After designing the required Python code, test it and iterate on some
+   random DAGs. Verify: are we really getting what we want?
+
+3. For upstream dependencies on other DAGs, we can find them directly using
+   resolved variables from Airflow-native operators like ExternalTaskSensor,
+   etc. But for downstream dependencies, we need to derive them from the
+   output graph.
+
+4. Sometimes a DAG depends on a previous DAG's store_time variable — that is
+   also a dependency. (Above I said "note the important points" — this is one
+   such example.)
+
+---
+
+GOALS:
+
+1. Airflow skeleton (full DAG structure with tasks, dependencies, operators,
+   and what each task does).
+
+2. We are going to migrate from Databricks to Snowflake. For that purpose we
+   need to see: what tasks does a DAG have, what are all the dependencies,
+   and what is the impact — because we need to recreate the backend database
+   architecture in Snowflake. That is someone else's job; don't implement it
+   here. But make our output useful for that.
+
+3. Keep it simple and straightforward. Don't implement unimportant outputs or
+   overly complex logic. We can process this graph output later if needed.

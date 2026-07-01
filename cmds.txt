@@ -1,0 +1,21 @@
+Example CLI invocations and execution usage for the 'dbt_dom_global_daily' DAG within this repository:
+
+1. Render the Interactive Visualization Graph:
+   By default, this saves the self-contained HTML page in output/dbt_dom_global_daily/
+   python tools/dag_visualizer.py dbt_dom_global_daily
+   (Yields: output/dbt_dom_global_daily/dbt_dom_global_daily.html)
+
+2. Query Full Details and Attributes of 'dbt_dom_global_daily':
+   python tools/dag_query.py show dbt_dom_global_daily --file tools/dag_lineage.json
+
+3. Query all Tasks inside 'dbt_dom_global_daily':
+   python tools/dag_query.py tasks dbt_dom_global_daily --file tools/dag_lineage.json
+
+4. Inspect the Intra-DAG Task-To-Task lineage structure:
+   python tools/dag_query.py intra dbt_dom_global_daily --file tools/dag_lineage.json
+
+5. Map the Downstream Blast Radius (transitive dependents):
+   python tools/dag_query.py impact dbt_dom_global_daily --file tools/dag_lineage.json
+
+6. Query immediate Downstream Neighborhood of DAG dependencies:
+   python tools/dag_query.py neighbors dbt_dom_global_daily --file tools/dag_lineage.json
