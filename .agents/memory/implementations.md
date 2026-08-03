@@ -60,3 +60,17 @@
 **Run:** From project root: `python tools/dag_extractor.py --dag-dir dags --var-dir variables --output dag_lineage.json`. From tools dir: `python dag_extractor.py --dag-dir ../dags --var-dir ../variables --output dag_lineage.json`.
 
 ---
+
+## [2026-07-01] DAG Extractor — Custom Sensor Cross-DAG Detection
+**Context:** `dbt_dom_global_daily` depends on `process_na_product_master_daily` via an inline `ProductMasterSensor(BaseSensorOperator)` class with `pm_dag_id` default parameter. The extractor only recognized `ExternalTaskSensor`/`TriggerDagRunOperator` for cross-DAG edges, missing custom sensor classes.
+**Finding:** Added Pass 0 (`_collect_custom_sensors`) to `dag_extractor.py` that detects class definitions extending sensor bases (or with "Sensor" in the name) whose `__init__` has `*dag_id*`-named parameters. These are recorded so that `_record_cross_ref` can emit `CustomSensor` mechanism edges when tasks using these classes are instantiated. Values come from kwargs at instantiation or class defaults.
+**Impact:** `dbt_dom_global_daily` now correctly shows `process_na_product_master_daily` as upstream. Any future inline custom sensors with dag_id-like params will be auto-detected. Added `CustomSensor` to `MECH_STYLE` in visualizer (indigo `#5c6bc0`).
+
+---
+
+## [2026-07-01] DAG Visualizer — Fixed `-o` flag (open in browser)
+**Context:** The `-o` flag was mapped to `--output` (filename argument), but since the tool always writes to `output/<dag_id>/<dag_id>.html`, this was confusing. Running `-o neighbours` silently consumed "neighbours" as a filename. Also, the info message went to stderr, causing PowerShell `NativeCommandError`.
+**Finding:** Changed `-o` to `--open` (boolean flag, opens the HTML in the default browser via `webbrowser.open()`). Custom output path remains as `--output` (long-form only). Info message now prints to stdout.
+**Impact:** `-o` now opens the generated file in the browser. `-o -n` = open with neighbors. `--output custom.html` for custom paths.
+
+---
