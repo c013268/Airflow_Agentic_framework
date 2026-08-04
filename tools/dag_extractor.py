@@ -91,6 +91,28 @@ def _clean(value: Any) -> Any:
     return value
 
 
+def _is_class_name(value: Any) -> bool:
+    """True for a real JVM main-class string (no leaked source templates)."""
+    return isinstance(value, str) and bool(value) and all(
+        c.isalnum() or c in "._$" for c in value
+    )
+
+
+def _clean_detail(value: Any) -> Any:
+    """Strip a resolved path/name field; drop it if it still holds source text.
+
+    Unresolved sub-expressions leak back as their source (e.g.
+    `dag_variables[step]['run_file']`); brackets/parens/braces/quotes never
+    appear in a real file path, package, entry point or notebook path.
+    """
+    if not isinstance(value, str):
+        return value
+    v = value.strip()
+    if not v or any(c in v for c in "[](){}'\""):
+        return None
+    return v
+
+
 def _extract_jar(libraries: Any) -> Any:
     """Pull jar / whl / egg paths out of a resolved `libraries` list."""
     jars: list[Any] = []
@@ -179,6 +201,11 @@ class FileLineageExtractor(ast.NodeVisitor):
         # var_name -> task_id that produces/consumes it (store-time variables)
         self._produced_var_tasks: dict[str, str | None] = {}
         self._consumed_var_tasks: dict[str, str | None] = {}
+        # factory func_name -> (operator_short, task_id_arg_index, task_id_param_name)
+        self._factories: dict[str, tuple[str, int, str]] = {}
+        # module-level functions that return a dict literal (e.g. Databricks
+        # `json=` payload builders): func_name -> ast.FunctionDef
+        self._json_builders: dict[str, ast.FunctionDef] = {}
 
     # -- public ------------------------------------------------------------- #
 
@@ -191,6 +218,10 @@ class FileLineageExtractor(ast.NodeVisitor):
 
         # Pass 0: detect custom sensor classes with cross-DAG dependencies
         self._collect_custom_sensors(tree)
+        # Pass 0b: detect operator-factory functions (task_id passed as arg)
+        self._collect_factories(tree)
+        # Pass 0c: detect functions that build/return a dict (json payload builders)
+        self._collect_json_builders(tree)
         # Pass 1: resolve module-level variables + var->task map
         self._collect_assignments(tree)
         # Pass 2: store-time Variable producers / consumers
@@ -347,9 +378,34 @@ class FileLineageExtractor(ast.NodeVisitor):
                 list_name = node.value.func.value.id
                 arg = node.value.args[0]
                 if isinstance(arg, ast.Name) and arg.id in self._var_to_task:
-                    self._task_lists.setdefault(list_name, []).append(
-                        self._var_to_task[arg.id]
-                    )
+                    tid = self._var_to_task[arg.id]
+                    # Skip unresolved template task_ids (e.g. loop-local operators
+                    # whose real, concrete ids are recorded per-iteration by
+                    # _track_loop_appends during visit_For Pattern 3).
+                    if "{" not in tid:
+                        self._task_lists.setdefault(list_name, []).append(tid)
+
+        # Track lists ASSIGNED from a literal of task instances:
+        #   ALL_TASKS = [op1, op2, ...]   (or a tuple)
+        # so `x >> ALL_TASKS` / `ALL_TASKS >> y` fan out to every member.
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and isinstance(node.value, (ast.List, ast.Tuple))
+                    and node.value.elts):
+                members: list[str] = []
+                for elt in node.value.elts:
+                    if isinstance(elt, ast.Name) and elt.id in self._var_to_task:
+                        tid = self._var_to_task[elt.id]
+                        if "{" not in tid:
+                            members.append(tid)
+                # Only treat as a task list when EVERY element is a task instance.
+                if members and len(members) == len(node.value.elts):
+                    lst = self._task_lists.setdefault(node.targets[0].id, [])
+                    for tid in members:
+                        if tid not in lst:
+                            lst.append(tid)
 
     def _get_conditional_if_nodes(self, tree: ast.Module, conditional_var_names: set[str]) -> set[int]:
         """Get the ids of If nodes at module level that assign conditional variables."""
@@ -572,17 +628,20 @@ class FileLineageExtractor(ast.NodeVisitor):
         if name in DAG_FACTORY_NAMES:
             self._record_dag(node)
 
-        task_id, dynamic = self._call_task_id(node)
-        if task_id:
-            short = (name or "").split(".")[-1]
-            action = self._extract_action(node, short)
-            if task_id not in self.tasks:
-                self.tasks[task_id] = {
-                    "operator": name or "Unknown",
-                    "action": action,
-                    "dynamic": dynamic,
-                }
-            self._record_cross_ref(node, name, task_id)
+        if name in self._factories:
+            self._record_factory_task(node, name)
+        else:
+            task_id, dynamic = self._call_task_id(node)
+            if task_id:
+                short = (name or "").split(".")[-1]
+                action = self._extract_action(node, short)
+                if task_id not in self.tasks:
+                    self.tasks[task_id] = {
+                        "operator": name or "Unknown",
+                        "action": action,
+                        "dynamic": dynamic,
+                    }
+                self._record_cross_ref(node, name, task_id)
 
         if name == "chain":
             self._record_chain(node.args)
@@ -594,6 +653,161 @@ class FileLineageExtractor(ast.NodeVisitor):
             self._record_set_method(node)
 
         self.generic_visit(node)
+
+    def _record_factory_task(self, node: ast.Call, name: str) -> None:
+        """Record a task created via an operator-factory function call.
+
+        The factory's task_id may be passed positionally or by keyword; resolve
+        it and register the task under the factory's underlying operator name.
+        """
+        op_short, idx, param_name = self._factories[name]
+        tid_node = self._kwarg(node, param_name)
+        if tid_node is None and idx < len(node.args):
+            tid_node = node.args[idx]
+        if tid_node is None:
+            return
+        s = self._resolve_str(tid_node)
+        dynamic = False
+        if s is None:
+            template = self._fstring_template(tid_node)
+            if template is not None:
+                s, dynamic = template, True
+        if s and s not in self.tasks:
+            self.tasks[s] = {
+                "operator": op_short,
+                "action": None,
+                "dynamic": dynamic,
+            }
+
+    def _visit_comprehension(self, node: ast.expr) -> None:
+        """Bind comprehension generator targets and visit the element expression.
+
+        Lets operator-producing comprehensions
+        (e.g. `[factory(task_id=e['id']) for e in cfg]`) record their tasks.
+        Falls back to the default walk when the iterable can't be resolved.
+        """
+        generators = node.generators  # type: ignore[attr-defined]
+        handled = [True]
+
+        def rec(i: int) -> None:
+            if i == len(generators):
+                if isinstance(node, ast.DictComp):
+                    self.visit(node.key)
+                    self.visit(node.value)
+                else:
+                    self.visit(node.elt)  # type: ignore[attr-defined]
+                return
+            gen = generators[i]
+            names = self._target_names(gen.target)
+            iterable = self._resolve_iterable(gen.iter) if names is not None else _UNRESOLVED
+            if names is None or iterable is _UNRESOLVED or not self._unpackable(names, iterable):
+                handled[0] = False
+                return
+            tuple_target = not isinstance(gen.target, ast.Name)
+            sentinel = object()
+            for value in iterable:
+                saved = {nm: self._var_obj.get(nm, sentinel) for nm in names}
+                try:
+                    if tuple_target:
+                        for nm, comp in zip(names, value):
+                            self._var_obj[nm] = comp
+                    else:
+                        self._var_obj[names[0]] = value
+                    keep = True
+                    for cond in gen.ifs:
+                        cv = self._resolve_value(cond)
+                        if cv is not _UNRESOLVED and not cv:
+                            keep = False
+                            break
+                    if keep:
+                        rec(i + 1)
+                finally:
+                    for nm in names:
+                        if saved[nm] is sentinel:
+                            self._var_obj.pop(nm, None)
+                        else:
+                            self._var_obj[nm] = saved[nm]
+
+        rec(0)
+        if not handled[0]:
+            self.generic_visit(node)
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comprehension(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        """Visit a function body, pre-binding its resolvable local assignments.
+
+        Straight-line assignments whose RHS resolves from module-level values are
+        bound before the body is walked, so loops / f-strings driven by function-
+        local config (e.g. `groups = cfg.get("groups"); for g in groups: ...`)
+        expand correctly. Bindings are isolated to the function via snapshot.
+        """
+        saved_obj = dict(self._var_obj)
+        for stmt in node.body:
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)):
+                val = self._resolve_value(stmt.value)
+                if val is not _UNRESOLVED:
+                    self._var_obj[stmt.targets[0].id] = val
+        self.generic_visit(node)
+        self._var_obj = saved_obj
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comprehension(node)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comprehension(node)
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comprehension(node)
+
+    def _collect_factories(self, tree: ast.Module) -> None:
+        """Detect module-level functions that return an operator instance.
+
+        A factory is `def f(..., task_id, ...): return SomeOperator(task_id=task_id, ...)`.
+        Records func_name -> (operator_short, task_id_arg_index, task_id_param).
+        """
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            op_call: ast.Call | None = None
+            op_short = ""
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Call):
+                    short = (self._call_name(sub.value) or "").split(".")[-1]
+                    if short.endswith("Operator") or short.endswith("Sensor"):
+                        op_call = sub.value
+                        op_short = short
+                        break
+            if op_call is None:
+                continue
+            tid_kw = self._kwarg(op_call, "task_id")
+            if not isinstance(tid_kw, ast.Name):
+                continue
+            param_name = tid_kw.id
+            params = list(node.args.posonlyargs) + list(node.args.args)
+            idx = next((k for k, a in enumerate(params) if a.arg == param_name), None)
+            if idx is None:
+                continue
+            self._factories[node.name] = (op_short, idx, param_name)
+
+    def _collect_json_builders(self, tree: ast.Module) -> None:
+        """Record module-level functions that return a dict literal.
+
+        Databricks operators are often called as `json=build_payload(...)` where
+        the builder returns a dict containing `spark_jar_task.main_class_name`.
+        The main_class is a constant, so the return dict can be resolved
+        statically to recover it (and the jar) for these tasks. Walks nested
+        scopes too (some DAG bodies live inside `with DAG(...) as dag:`).
+        """
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Dict):
+                    self._json_builders[node.name] = node
+                    break
 
     def visit_Expr(self, node: ast.Expr) -> None:
         if isinstance(node.value, ast.BinOp):
@@ -673,8 +887,412 @@ class FileLineageExtractor(ast.NodeVisitor):
                         self._var_to_task[v] = saved[v]
                 return
 
+        # Pattern 3: for <name>/(<names>) in <concrete iterable>
+        # e.g. `for file_type in file_types_list:` where file_types_list resolves
+        # to a list of strings, `for entry in <list-of-dicts>`, or
+        # `for k, v in banners.items():`. Bind the loop var(s) to each concrete
+        # value and re-visit the body so dynamically-formatted task_ids resolve.
+        names = self._target_names(node.target)
+        if names is not None:
+            iterable = self._resolve_iterable(node.iter)
+            if iterable is not _UNRESOLVED and self._unpackable(names, iterable):
+                sentinel = object()
+                saved_obj = {nm: self._var_obj.get(nm, sentinel) for nm in names}
+                saved_tasks: dict[str, str | None] = {}
+                touched_tasks: set[str] = set()
+                tuple_target = not isinstance(node.target, ast.Name)
+                # Pre-populate operator-accumulator lists across ALL iterations so
+                # subscript wiring (`end_list[i-1] >> start_list[i]`, post-loop
+                # `start_list[0]`) resolves to real task_ids during the loop.
+                self._prepopulate_loop_accumulators(node, names, iterable, tuple_target)
+                for value in iterable:
+                    if tuple_target:
+                        for nm, comp in zip(names, value):
+                            self._var_obj[nm] = comp
+                    else:
+                        self._var_obj[names[0]] = value
+                    for stmt in node.body:
+                        self._bind_loop_assignment(stmt, saved_tasks, touched_tasks)
+                        self.visit(stmt)
+                    # Record per-iteration `<list>.append(<operator>)` so later
+                    # wiring loops over the accumulator resolve to concrete edges.
+                    for stmt in node.body:
+                        self._track_loop_appends(stmt)
+                # Restore loop var(s)
+                for nm in names:
+                    if saved_obj[nm] is sentinel:
+                        self._var_obj.pop(nm, None)
+                    else:
+                        self._var_obj[nm] = saved_obj[nm]
+                # Operator variables assigned in the loop body keep their LAST
+                # iteration's task_id (Python scoping), so post-loop wiring such
+                # as `... >> ingestion_task >> ...` resolves to the real final
+                # task instead of a phantom node named after the variable.
+                return
+
         # Default: visit normally
         self.generic_visit(node)
+
+    @staticmethod
+    def _target_names(target: ast.expr) -> list[str] | None:
+        """Return the loop target variable name(s), or None if unsupported.
+
+        Supports a single Name or a flat Tuple/List of Names (tuple unpacking).
+        """
+        if isinstance(target, ast.Name):
+            return [target.id]
+        if isinstance(target, (ast.Tuple, ast.List)):
+            if target.elts and all(isinstance(e, ast.Name) for e in target.elts):
+                return [e.id for e in target.elts]  # type: ignore[attr-defined]
+        return None
+
+    @staticmethod
+    def _unpackable(names: list[str], iterable: list[Any]) -> bool:
+        """For tuple-unpacking targets, verify every element unpacks cleanly."""
+        if len(names) == 1:
+            return True
+        for value in iterable:
+            if not (isinstance(value, (list, tuple)) and len(value) == len(names)):
+                return False
+        return True
+
+    def _resolve_iterable(self, node: ast.expr) -> Any:
+        """Resolve a for-loop / comprehension iterable to a concrete list.
+
+        Accepts a list/tuple whose elements each resolve to a concrete value —
+        scalars (str/int/float/bool) or containers (dict/list/tuple), the latter
+        supporting `for entry in <list-of-dicts>` and `for k, v in <items>`.
+        Also resolves `range(...)` calls. Returns _UNRESOLVED when the iterable
+        cannot be statically determined (avoids leaking raw source expressions).
+        """
+        # range(start?, stop, step?)
+        if (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "range"):
+            args = [self._resolve_value(a) for a in node.args]
+            if any(a is _UNRESOLVED for a in args):
+                return _UNRESOLVED
+            if not args or not all(isinstance(a, int) for a in args):
+                return _UNRESOLVED
+            try:
+                return list(range(*args))
+            except (TypeError, ValueError):
+                return _UNRESOLVED
+
+        # enumerate(iterable[, start])
+        if (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "enumerate"
+                and node.args):
+            inner = self._resolve_iterable(node.args[0])
+            if inner is _UNRESOLVED:
+                return _UNRESOLVED
+            start = 0
+            if len(node.args) > 1:
+                start = self._resolve_value(node.args[1])
+                if not isinstance(start, int):
+                    return _UNRESOLVED
+            return [list(pair) for pair in enumerate(inner, start)]
+
+        # zip(a, b, ...)
+        if (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "zip"
+                and node.args):
+            lists = [self._resolve_iterable(a) for a in node.args]
+            if any(x is _UNRESOLVED for x in lists):
+                return _UNRESOLVED
+            return [list(pair) for pair in zip(*lists)]
+
+        if isinstance(node, (ast.List, ast.Tuple)):
+            out: list[Any] = []
+            for elt in node.elts:
+                v = self._resolve_value(elt)
+                if v is _UNRESOLVED or not self._is_concrete_element(v):
+                    return _UNRESOLVED
+                out.append(v)
+            return out if out else _UNRESOLVED
+        val = self._resolve_value(node)
+        if (isinstance(val, (list, tuple)) and val
+                and all(self._is_concrete_element(x) for x in val)):
+            return list(val)
+        return _UNRESOLVED
+
+    @staticmethod
+    def _is_concrete_element(v: Any) -> bool:
+        """A statically-resolved loop element: a scalar or a concrete container."""
+        return isinstance(v, (str, int, float, bool, dict, list, tuple))
+
+    def _resolve_comprehension(self, node: ast.expr) -> Any:
+        """Resolve a list/set/generator/dict comprehension to a concrete value.
+
+        Binds each generator target over its resolved iterable (honouring `if`
+        filters) and evaluates the element expression. Returns _UNRESOLVED if any
+        iterable, target, or element cannot be statically resolved.
+        """
+        is_dict = isinstance(node, ast.DictComp)
+        results: list[Any] = []
+        pairs: list[tuple[Any, Any]] = []
+        generators = node.generators  # type: ignore[attr-defined]
+
+        def rec(i: int) -> bool:
+            if i == len(generators):
+                if is_dict:
+                    k = self._resolve_value(node.key)  # type: ignore[attr-defined]
+                    if k is _UNRESOLVED or not isinstance(k, (str, int, float, bool)):
+                        return False
+                    v = self._resolve_value(node.value)  # type: ignore[attr-defined]
+                    pairs.append((k, v if v is not _UNRESOLVED else unparse(node.value)))  # type: ignore[attr-defined]
+                else:
+                    v = self._resolve_value(node.elt)  # type: ignore[attr-defined]
+                    if v is _UNRESOLVED:
+                        return False
+                    results.append(v)
+                return True
+            gen = generators[i]
+            if getattr(gen, "is_async", 0):
+                return False
+            names = self._target_names(gen.target)
+            if names is None:
+                return False
+            iterable = self._resolve_iterable(gen.iter)
+            if iterable is _UNRESOLVED or not self._unpackable(names, iterable):
+                return False
+            tuple_target = not isinstance(gen.target, ast.Name)
+            sentinel = object()
+            for value in iterable:
+                saved = {nm: self._var_obj.get(nm, sentinel) for nm in names}
+                try:
+                    if tuple_target:
+                        for nm, comp in zip(names, value):
+                            self._var_obj[nm] = comp
+                    else:
+                        self._var_obj[names[0]] = value
+                    keep = True
+                    for cond in gen.ifs:
+                        cv = self._resolve_value(cond)
+                        if cv is _UNRESOLVED:
+                            return False
+                        if not cv:
+                            keep = False
+                            break
+                    if keep and not rec(i + 1):
+                        return False
+                finally:
+                    for nm in names:
+                        if saved[nm] is sentinel:
+                            self._var_obj.pop(nm, None)
+                        else:
+                            self._var_obj[nm] = saved[nm]
+            return True
+
+        if not rec(0):
+            return _UNRESOLVED
+        if is_dict:
+            return {k: v for k, v in pairs}
+        return results
+
+
+    def _bind_loop_assignment(
+        self,
+        stmt: ast.stmt,
+        saved_tasks: dict[str, str | None],
+        touched_tasks: set[str],
+    ) -> None:
+        """Bind a single loop-body assignment so later statements resolve.
+
+        Updates `_var_obj` for value assignments and `_var_to_task` for operator
+        instantiations (so `>>` edges referencing the operator var resolve to the
+        concrete, per-iteration task_id). Recurses into the taken branch of `if`
+        statements and into `with` bodies to bind nested assignments.
+        """
+        if isinstance(stmt, ast.If):
+            cond = self._resolve_value(stmt.test)
+            if cond is _UNRESOLVED:
+                return
+            for inner in (stmt.body if cond else stmt.orelse):
+                self._bind_loop_assignment(inner, saved_tasks, touched_tasks)
+            return
+        if isinstance(stmt, ast.With):
+            for inner in stmt.body:
+                self._bind_loop_assignment(inner, saved_tasks, touched_tasks)
+            return
+        if not (isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)):
+            return
+        name = stmt.targets[0].id
+        value = self._resolve_value(stmt.value)
+        if value is not _UNRESOLVED:
+            self._var_obj[name] = value
+        if isinstance(stmt.value, ast.Call):
+            tid, _dyn = self._call_task_id(stmt.value)
+            if tid:
+                if name not in saved_tasks:
+                    saved_tasks[name] = self._var_to_task.get(name)
+                    touched_tasks.add(name)
+                self._var_to_task[name] = tid
+                callable_kw = self._kwarg(stmt.value, "python_callable")
+                if isinstance(callable_kw, ast.Name):
+                    self._callable_to_task[callable_kw.id] = tid
+
+    def _prepopulate_loop_accumulators(
+        self, node: ast.For, names: list[str], iterable: list[Any], tuple_target: bool
+    ) -> None:
+        """Fully populate operator-accumulator lists across ALL loop iterations.
+
+        Some DAGs wire groups via subscript into per-iteration accumulators
+        (`start_list.append(op)` then `end_list[i-1] >> start_list[i]`). A
+        lightweight assignment+append scan up front — before the body is
+        visited — lets those subscripts resolve to real task_ids during the loop
+        (index `i` is present) instead of collapsing to phantom nodes. Runs no
+        edge/task recording; the main visit pass does that.
+        """
+        sentinel = object()
+        saved_obj = {nm: self._var_obj.get(nm, sentinel) for nm in names}
+        for value in iterable:
+            if tuple_target:
+                for nm, comp in zip(names, value):
+                    self._var_obj[nm] = comp
+            else:
+                self._var_obj[names[0]] = value
+            local_ops: dict[str, str] = {}
+            for stmt in node.body:
+                if (isinstance(stmt, ast.Assign)
+                        and len(stmt.targets) == 1
+                        and isinstance(stmt.targets[0], ast.Name)
+                        and isinstance(stmt.value, ast.Call)):
+                    tid, _dyn = self._call_task_id(stmt.value)
+                    if tid and "{" not in tid:
+                        local_ops[stmt.targets[0].id] = tid
+                elif (isinstance(stmt, ast.Expr)
+                        and isinstance(stmt.value, ast.Call)
+                        and isinstance(stmt.value.func, ast.Attribute)
+                        and stmt.value.func.attr == "append"
+                        and isinstance(stmt.value.func.value, ast.Name)
+                        and stmt.value.args
+                        and isinstance(stmt.value.args[0], ast.Name)):
+                    var = stmt.value.args[0].id
+                    if var in local_ops:
+                        lst = self._task_lists.setdefault(stmt.value.func.value.id, [])
+                        if local_ops[var] not in lst:
+                            lst.append(local_ops[var])
+        for nm in names:
+            if saved_obj[nm] is sentinel:
+                self._var_obj.pop(nm, None)
+            else:
+                self._var_obj[nm] = saved_obj[nm]
+
+    def _track_loop_appends(self, stmt: ast.stmt) -> None:
+        """Record `<list>.append(<operator_var>)` inside a dynamic loop.
+
+        Accumulator lists filled per-iteration (`tasks.append(task)`) must resolve
+        to the concrete per-iteration task_ids so later wiring loops
+        (`for t in tasks: start >> t`, `zip(tasks, exec_tasks)`) emit real edges.
+        Recurses into the taken branch of `if`/`with` (e.g. `if not only_all:`).
+        Called after the iteration body is visited, so `_var_to_task` is current.
+        """
+        if isinstance(stmt, ast.If):
+            cond = self._resolve_value(stmt.test)
+            if cond is _UNRESOLVED:
+                return
+            for inner in (stmt.body if cond else stmt.orelse):
+                self._track_loop_appends(inner)
+            return
+        if isinstance(stmt, ast.With):
+            for inner in stmt.body:
+                self._track_loop_appends(inner)
+            return
+        if (isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and stmt.value.func.attr == "append"
+                and isinstance(stmt.value.func.value, ast.Name)
+                and stmt.value.args):
+            arg = stmt.value.args[0]
+            if isinstance(arg, ast.Name) and arg.id in self._var_to_task:
+                tid = self._var_to_task[arg.id]
+                if "{" not in tid:
+                    lst = self._task_lists.setdefault(stmt.value.func.value.id, [])
+                    if tid not in lst:
+                        lst.append(tid)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        """Register task-list comprehensions so wiring over them resolves.
+
+        `X = [factory(task_id=e["id"]) for e in cfg]` builds a list of task
+        instances; record X -> [task_id, ...] in `_task_lists` so `X >> y` and
+        `for t in X:` fan out to real edges instead of a phantom `X` node.
+        """
+        if (len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, (ast.ListComp, ast.GeneratorExp, ast.SetComp))):
+            tids = self._comprehension_task_ids(node.value)
+            if tids:
+                lst = self._task_lists.setdefault(node.targets[0].id, [])
+                for tid in tids:
+                    if tid not in lst:
+                        lst.append(tid)
+        self.generic_visit(node)
+
+    def _elt_call_task_id(self, call: ast.Call) -> str | None:
+        """Resolve the concrete task_id of an operator/factory Call element."""
+        name = self._call_name(call)
+        if name in self._factories:
+            _op_short, idx, param_name = self._factories[name]
+            tnode = self._kwarg(call, param_name)
+            if tnode is None and idx < len(call.args):
+                tnode = call.args[idx]
+            return self._resolve_str(tnode) if tnode is not None else None
+        tid, _dyn = self._call_task_id(call)
+        return tid
+
+    def _comprehension_task_ids(self, node: ast.expr) -> list[str]:
+        """Compute the concrete task_ids produced by a task-list comprehension."""
+        elt = getattr(node, "elt", None)
+        if not isinstance(elt, ast.Call):
+            return []
+        out: list[str] = []
+        generators = node.generators  # type: ignore[attr-defined]
+
+        def rec(i: int) -> None:
+            if i == len(generators):
+                tid = self._elt_call_task_id(elt)
+                if tid and "{" not in tid:
+                    out.append(tid)
+                return
+            gen = generators[i]
+            names = self._target_names(gen.target)
+            iterable = self._resolve_iterable(gen.iter) if names is not None else _UNRESOLVED
+            if names is None or iterable is _UNRESOLVED or not self._unpackable(names, iterable):
+                return
+            tuple_target = not isinstance(gen.target, ast.Name)
+            sentinel = object()
+            for value in iterable:
+                saved = {nm: self._var_obj.get(nm, sentinel) for nm in names}
+                try:
+                    if tuple_target:
+                        for nm, comp in zip(names, value):
+                            self._var_obj[nm] = comp
+                    else:
+                        self._var_obj[names[0]] = value
+                    keep = True
+                    for cond in gen.ifs:
+                        cv = self._resolve_value(cond)
+                        if cv is not _UNRESOLVED and not cv:
+                            keep = False
+                            break
+                    if keep:
+                        rec(i + 1)
+                finally:
+                    for nm in names:
+                        if saved[nm] is sentinel:
+                            self._var_obj.pop(nm, None)
+                        else:
+                            self._var_obj[nm] = saved[nm]
+
+        rec(0)
+        return out
 
     def visit_If(self, node: ast.If) -> None:
         """Evaluate if/elif/else conditions and only visit the resolved branch."""
@@ -736,26 +1354,46 @@ class FileLineageExtractor(ast.NodeVisitor):
                 return
             sjt = payload.get("spark_jar_task")
             if isinstance(sjt, dict):
-                spec.setdefault("main_class", sjt.get("main_class_name"))
+                mc = sjt.get("main_class_name")
+                if _is_class_name(mc):
+                    spec.setdefault("main_class", mc)
                 if sjt.get("parameters") is not None:
                     spec.setdefault("parameters", sjt.get("parameters"))
             nb = payload.get("notebook_task")
             if isinstance(nb, dict):
-                spec.setdefault("notebook_path", nb.get("notebook_path"))
+                path = _clean_detail(nb.get("notebook_path"))
+                if path is not None:
+                    spec.setdefault("notebook_path", path)
             spt = payload.get("spark_python_task")
             if isinstance(spt, dict):
-                spec.setdefault("python_file", spt.get("python_file"))
+                pf = _clean_detail(spt.get("python_file"))
+                if pf is not None:
+                    spec.setdefault("python_file", pf)
+            pw = payload.get("python_wheel_task")
+            if isinstance(pw, dict):
+                pkg = _clean_detail(pw.get("package_name"))
+                ep = _clean_detail(pw.get("entry_point"))
+                if pkg is not None:
+                    spec.setdefault("package_name", pkg)
+                if ep is not None:
+                    spec.setdefault("entry_point", ep)
+                if pw.get("parameters") is not None:
+                    spec.setdefault("parameters", pw.get("parameters"))
             jar = _extract_jar(payload.get("libraries"))
             if jar is not None:
                 spec.setdefault("jar", jar)
 
-        # Form A: json={...nested...}
+        # Form A: json={...nested...} or json=build_payload(...)
         json_kw = self._kwarg(node, "json")
         if json_kw is not None:
-            absorb_spec(self._resolve_value(json_kw))
+            payload = self._resolve_value(json_kw)
+            if not isinstance(payload, dict) and isinstance(json_kw, ast.Call):
+                payload = self._resolve_json_builder_call(json_kw)
+            absorb_spec(payload)
 
         # Form B: direct kwargs spark_jar_task=..., libraries=..., etc.
-        for key in ("spark_jar_task", "notebook_task", "spark_python_task"):
+        for key in ("spark_jar_task", "notebook_task", "spark_python_task",
+                    "python_wheel_task"):
             kw = self._kwarg(node, key)
             if kw is not None:
                 absorb_spec({key: self._resolve_value(kw)})
@@ -769,6 +1407,46 @@ class FileLineageExtractor(ast.NodeVisitor):
         spec.setdefault("jar", None)
         # sanitize unresolved sentinels that may have leaked into nested values
         return {k: _clean(v) for k, v in spec.items()}
+
+    def _resolve_json_builder_call(self, call: ast.Call) -> Any:
+        """Resolve `builder(...)` where builder returns a dict literal.
+
+        Binds resolvable call args to the builder's params, then statically
+        resolves the returned dict so constant fields (e.g. `main_class_name`)
+        and module-level Variables (e.g. jar paths) are recovered. Params that
+        don't resolve stay unresolved and are sanitized away by the caller.
+        """
+        name = (self._call_name(call) or "").split(".")[-1]
+        fn = self._json_builders.get(name)
+        if fn is None:
+            return _UNRESOLVED
+        ret = next((s.value for s in ast.walk(fn)
+                    if isinstance(s, ast.Return) and isinstance(s.value, ast.Dict)), None)
+        if ret is None:
+            return _UNRESOLVED
+        params = list(fn.args.posonlyargs) + list(fn.args.args)
+        bound: dict[str, Any] = {}
+        for i, arg in enumerate(call.args):
+            if i < len(params) and params[i].arg:
+                bound[params[i].arg] = self._resolve_value(arg)
+        for kw in call.keywords:
+            if kw.arg:
+                bound[kw.arg] = self._resolve_value(kw.value)
+        sentinel = object()
+        saved = {p: self._var_obj.get(p, sentinel) for p in bound}
+        for p, v in bound.items():
+            if v is _UNRESOLVED:
+                self._var_obj.pop(p, None)
+            else:
+                self._var_obj[p] = v
+        try:
+            return self._resolve_value(ret)
+        finally:
+            for p, prev in saved.items():
+                if prev is sentinel:
+                    self._var_obj.pop(p, None)
+                else:
+                    self._var_obj[p] = prev
 
     # -- cross-DAG refs ----------------------------------------------------- #
 
@@ -886,9 +1564,37 @@ class FileLineageExtractor(ast.NodeVisitor):
         if isinstance(node, ast.Call):
             tid, _dyn = self._call_task_id(node)
             return [tid] if tid else [None]
+        if isinstance(node, ast.Subscript):
+            tid = self._subscript_task_id(node)
+            return [tid] if tid else [None]
         if isinstance(node, ast.Attribute):
             return [node.attr]
         return [None]
+
+    def _subscript_task_id(self, node: ast.Subscript) -> str | None:
+        """Resolve `<accumulator>[index]` to a concrete task_id.
+
+        Handles operator-accumulator lists wired via subscript, e.g.
+        `start_list[0]`, `end_list[i - 1]`, `end_list[len(end_list) - 1]`.
+        Temporarily binds every known task-list to its concrete task_id list so
+        both `len(...)` and the index expression resolve against real ids.
+        """
+        base = node.value
+        if not (isinstance(base, ast.Name) and base.id in self._task_lists):
+            return None
+        sentinel = object()
+        saved = {name: self._var_obj.get(name, sentinel) for name in self._task_lists}
+        for name, ids in self._task_lists.items():
+            self._var_obj[name] = list(ids)
+        try:
+            val = self._resolve_value(node)
+        finally:
+            for name, prev in saved.items():
+                if prev is sentinel:
+                    self._var_obj.pop(name, None)
+                else:
+                    self._var_obj[name] = prev
+        return val if isinstance(val, str) and val and "{" not in val else None
 
     # -- value resolution --------------------------------------------------- #
 
@@ -898,6 +1604,8 @@ class FileLineageExtractor(ast.NodeVisitor):
             return _UNRESOLVED
         if isinstance(node, ast.Constant):
             return node.value
+        if isinstance(node, ast.JoinedStr):
+            return self._resolve_joinedstr(node)
         if isinstance(node, ast.Name):
             if node.id in ("True", "False"):
                 return node.id == "True"
@@ -919,9 +1627,27 @@ class FileLineageExtractor(ast.NodeVisitor):
             return out
         if isinstance(node, ast.Subscript):
             base = self._resolve_value(node.value)
-            key_node = node.slice.value if isinstance(node.slice, ast.Index) else node.slice  # type: ignore[attr-defined]
-            key = self._resolve_value(key_node)
-            if base is not _UNRESOLVED and key is not _UNRESOLVED:
+            if base is _UNRESOLVED:
+                return _UNRESOLVED
+            sl = node.slice
+            if isinstance(sl, ast.Index):  # py3.8 compatibility
+                sl = sl.value  # type: ignore[attr-defined]
+            # Slice subscript, e.g. x[:-1], x[1:], x[::2]
+            if isinstance(sl, ast.Slice):
+                def _bound(p: ast.expr | None) -> Any:
+                    if p is None:
+                        return None
+                    return self._resolve_value(p)
+                lo, up, st = _bound(sl.lower), _bound(sl.upper), _bound(sl.step)
+                if _UNRESOLVED in (lo, up, st):
+                    return _UNRESOLVED
+                try:
+                    return base[slice(lo, up, st)]
+                except (TypeError, ValueError):
+                    return _UNRESOLVED
+            # Index subscript, e.g. d["key"], lst[0]
+            key = self._resolve_value(sl)
+            if key is not _UNRESOLVED:
                 try:
                     return base[key]
                 except (KeyError, IndexError, TypeError):
@@ -929,16 +1655,30 @@ class FileLineageExtractor(ast.NodeVisitor):
             return _UNRESOLVED
         if isinstance(node, ast.Call):
             return self._resolve_call(node)
+        if isinstance(node, ast.IfExp):
+            test = self._resolve_value(node.test)
+            if test is _UNRESOLVED:
+                return _UNRESOLVED
+            return self._resolve_value(node.body if test else node.orelse)
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            return self._resolve_comprehension(node)
         if isinstance(node, ast.Compare):
             return self._resolve_compare(node)
         if isinstance(node, ast.BoolOp):
             return self._resolve_boolop(node)
         if isinstance(node, ast.UnaryOp):
             return self._resolve_unaryop(node)
+        if isinstance(node, ast.BinOp):
+            return self._resolve_binop(node)
         return _UNRESOLVED
 
     def _resolve_call(self, node: ast.Call) -> Any:
         func = node.func
+        # User-defined dict/json builder (e.g. `create_spark_config(...)`), so
+        # `config = build(...)` then `json=config` resolves the same as inline.
+        builder_name = (self._call_name(node) or "").split(".")[-1]
+        if builder_name in self._json_builders:
+            return self._resolve_json_builder_call(node)
         if isinstance(func, ast.Attribute):
             owner = func.value
             attr = func.attr
@@ -965,11 +1705,109 @@ class FileLineageExtractor(ast.NodeVisitor):
                         return base.get(key, default)
                 return _UNRESOLVED
 
-            # "{}".format(x)
-            if attr == "format" and isinstance(owner, ast.Constant) and owner.value == "{}":
-                if node.args:
-                    v = self._resolve_value(node.args[0])
-                    return str(v) if v is not _UNRESOLVED else _UNRESOLVED
+            # os.path.split/basename/dirname/join/splitext (before str.* methods)
+            if (isinstance(owner, ast.Attribute) and owner.attr == "path"
+                    and attr in ("split", "basename", "dirname", "join", "splitext")):
+                args = [self._resolve_value(a) for a in node.args]
+                if any(a is _UNRESOLVED for a in args) or not all(isinstance(a, str) for a in args):
+                    return _UNRESOLVED
+                try:
+                    if attr == "split":
+                        return list(os.path.split(args[0]))
+                    if attr == "basename":
+                        return os.path.basename(args[0])
+                    if attr == "dirname":
+                        return os.path.dirname(args[0])
+                    if attr == "splitext":
+                        return list(os.path.splitext(args[0]))
+                    return os.path.join(*args)
+                except (TypeError, ValueError):
+                    return _UNRESOLVED
+
+            # str.split(sep) / str.split()
+            if attr == "split":
+                base = self._resolve_value(owner)
+                if isinstance(base, str):
+                    if not node.args:
+                        return base.split()
+                    sep = self._resolve_value(node.args[0])
+                    if isinstance(sep, str):
+                        return base.split(sep)
+                return _UNRESOLVED
+
+            # str.join(iterable)
+            if attr == "join" and node.args:
+                base = self._resolve_value(owner)
+                items = self._resolve_value(node.args[0])
+                if (isinstance(base, str) and isinstance(items, (list, tuple))
+                        and all(isinstance(x, str) for x in items)):
+                    return base.join(items)
+                return _UNRESOLVED
+
+            if attr == "replace":
+                base = self._resolve_value(owner)
+                if isinstance(base, str) and len(node.args) >= 2:
+                    old = self._resolve_value(node.args[0])
+                    new = self._resolve_value(node.args[1])
+                    if isinstance(old, str) and isinstance(new, str):
+                        return base.replace(old, new)
+                return _UNRESOLVED
+
+            # str.strip()/lstrip()/rstrip()
+            if attr in ("strip", "lstrip", "rstrip"):
+                base = self._resolve_value(owner)
+                if isinstance(base, str):
+                    chars = self._resolve_value(node.args[0]) if node.args else None
+                    if chars is _UNRESOLVED:
+                        return _UNRESOLVED
+                    return getattr(base, attr)(chars)
+                return _UNRESOLVED
+
+            # dict.keys() / dict.values() / dict.items()
+            if attr in ("keys", "values", "items") and not node.args:
+                base = self._resolve_value(owner)
+                if isinstance(base, dict):
+                    if attr == "keys":
+                        return list(base.keys())
+                    if attr == "values":
+                        return list(base.values())
+                    return list(base.items())
+                return _UNRESOLVED
+
+            # json.loads(x) — x may already be a deserialized dict/list in the store
+            if attr == "loads" and node.args:
+                v = self._resolve_value(node.args[0])
+                if isinstance(v, (dict, list)):
+                    return v
+                if isinstance(v, str):
+                    try:
+                        return json.loads(v)
+                    except (ValueError, TypeError):
+                        return _UNRESOLVED
+                return _UNRESOLVED
+
+            # "<template>".format(*args, **kwargs) — general, incl. "{}" and "{0}"
+            if attr == "format":
+                base = self._resolve_value(owner)
+                if isinstance(base, str):
+                    args: list[Any] = []
+                    for a in node.args:
+                        v = self._resolve_value(a)
+                        if v is _UNRESOLVED:
+                            return _UNRESOLVED
+                        args.append(v)
+                    kwargs: dict[str, Any] = {}
+                    for kw in node.keywords:
+                        if kw.arg is None:
+                            return _UNRESOLVED
+                        v = self._resolve_value(kw.value)
+                        if v is _UNRESOLVED:
+                            return _UNRESOLVED
+                        kwargs[kw.arg] = v
+                    try:
+                        return base.format(*args, **kwargs)
+                    except (IndexError, KeyError, ValueError):
+                        return _UNRESOLVED
                 return _UNRESOLVED
 
         # int(x), str(x), float(x) builtins
@@ -982,7 +1820,73 @@ class FileLineageExtractor(ast.NodeVisitor):
             except (ValueError, TypeError):
                 return _UNRESOLVED
 
+        # format(value[, spec]) builtin
+        if isinstance(func, ast.Name) and func.id == "format" and node.args:
+            v = self._resolve_value(node.args[0])
+            if v is _UNRESOLVED:
+                return _UNRESOLVED
+            spec: Any = ""
+            if len(node.args) > 1:
+                spec = self._resolve_value(node.args[1])
+                if spec is _UNRESOLVED or not isinstance(spec, str):
+                    return _UNRESOLVED
+            try:
+                return format(v, spec)
+            except (ValueError, TypeError):
+                return _UNRESOLVED
+
+        # len(x) builtin
+        if isinstance(func, ast.Name) and func.id == "len" and node.args:
+            v = self._resolve_value(node.args[0])
+            if v is _UNRESOLVED:
+                return _UNRESOLVED
+            try:
+                return len(v)
+            except TypeError:
+                return _UNRESOLVED
+
+        # loads(x) — bare json.loads imported as `from json import loads`
+        if isinstance(func, ast.Name) and func.id == "loads" and node.args:
+            v = self._resolve_value(node.args[0])
+            if isinstance(v, (dict, list)):
+                return v
+            if isinstance(v, str):
+                try:
+                    return json.loads(v)
+                except (ValueError, TypeError):
+                    return _UNRESOLVED
+            return _UNRESOLVED
+
+        # isinstance(x, type_or_tuple)
+        if isinstance(func, ast.Name) and func.id == "isinstance" and len(node.args) == 2:
+            v = self._resolve_value(node.args[0])
+            if v is _UNRESOLVED:
+                return _UNRESOLVED
+            types = self._resolve_type_arg(node.args[1])
+            if types is None:
+                return _UNRESOLVED
+            return isinstance(v, types)
+
         return _UNRESOLVED
+
+    @staticmethod
+    def _resolve_type_arg(node: ast.expr) -> Any:
+        """Map a type name (or tuple of names) to Python types for isinstance()."""
+        type_map = {
+            "list": list, "dict": dict, "str": str, "int": int,
+            "float": float, "bool": bool, "tuple": tuple, "set": set,
+        }
+        if isinstance(node, ast.Name) and node.id in type_map:
+            return type_map[node.id]
+        if isinstance(node, ast.Tuple):
+            out = []
+            for e in node.elts:
+                if isinstance(e, ast.Name) and e.id in type_map:
+                    out.append(type_map[e.id])
+                else:
+                    return None
+            return tuple(out) if out else None
+        return None
 
     def _resolve_compare(self, node: ast.Compare) -> Any:
         """Resolve comparison expressions like `int(x) == 0`."""
@@ -1006,6 +1910,10 @@ class FileLineageExtractor(ast.NodeVisitor):
                     result = (left > right)
                 elif isinstance(op, ast.GtE):
                     result = (left >= right)
+                elif isinstance(op, ast.In):
+                    result = (left in right)
+                elif isinstance(op, ast.NotIn):
+                    result = (left not in right)
                 else:
                     return _UNRESOLVED
                 if not result:
@@ -1033,6 +1941,79 @@ class FileLineageExtractor(ast.NodeVisitor):
                 if v:
                     return v
             return v
+        return _UNRESOLVED
+
+    def _resolve_joinedstr(self, node: ast.JoinedStr) -> Any:
+        """Resolve an f-string to a concrete string when every part resolves."""
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant):
+                parts.append(str(value.value))
+            elif isinstance(value, ast.FormattedValue):
+                v = self._resolve_value(value.value)
+                if v is _UNRESOLVED:
+                    return _UNRESOLVED
+                if value.conversion == 114:      # !r
+                    v = repr(v)
+                elif value.conversion == 97:     # !a
+                    v = ascii(v)
+                elif value.conversion == 115:    # !s
+                    v = str(v)
+                spec = ""
+                if value.format_spec is not None:
+                    spec = self._resolve_value(value.format_spec)
+                    if spec is _UNRESOLVED or not isinstance(spec, str):
+                        return _UNRESOLVED
+                try:
+                    parts.append(format(v, spec))
+                except (ValueError, TypeError):
+                    return _UNRESOLVED
+            else:
+                return _UNRESOLVED
+        return "".join(parts)
+
+    def _resolve_binop(self, node: ast.BinOp) -> Any:
+        """Resolve binary operations used in task_id construction.
+
+        Supports str/number `+` (concatenation), `%` (old-style formatting),
+        and `*` (repetition/multiplication). Used for task_ids like
+        `'ingestion_{}'.format(t) + '_gen2'` or `'prefix_' + i`.
+        """
+        left = self._resolve_value(node.left)
+        if left is _UNRESOLVED:
+            return _UNRESOLVED
+        right = self._resolve_value(node.right)
+        if right is _UNRESOLVED:
+            return _UNRESOLVED
+        try:
+            if isinstance(node.op, ast.Add):
+                if isinstance(left, str) and isinstance(right, str):
+                    return left + right
+                if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+                    return left + right
+                if isinstance(left, list) and isinstance(right, list):
+                    return left + right
+                return _UNRESOLVED
+            if isinstance(node.op, ast.Mod):
+                if isinstance(left, str):
+                    return left % right
+                return _UNRESOLVED
+            if isinstance(node.op, ast.Mult):
+                if isinstance(left, (str, int, float)) and isinstance(right, (str, int, float)):
+                    return left * right
+                return _UNRESOLVED
+            if isinstance(node.op, (ast.Sub, ast.Div, ast.FloorDiv, ast.Pow)):
+                if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+                    if isinstance(node.op, ast.Sub):
+                        return left - right
+                    if isinstance(node.op, ast.Div):
+                        return left / right
+                    if isinstance(node.op, ast.FloorDiv):
+                        return left // right
+                    return left ** right
+                return _UNRESOLVED
+        except (TypeError, ValueError, KeyError):
+            return _UNRESOLVED
         return _UNRESOLVED
 
     def _resolve_unaryop(self, node: ast.UnaryOp) -> Any:

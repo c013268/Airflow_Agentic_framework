@@ -52,6 +52,21 @@ def build_dag_overview(dags: dict) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _backend(operator: str, action: dict) -> str:
+    """Classify what a Databricks task actually runs (for migration triage)."""
+    if operator in ("DatabricksCreateClusterOperator", "DatabricksTerminateClusterOperator"):
+        return "cluster_lifecycle"
+    if action.get("main_class"):
+        return "spark_jar"
+    if action.get("python_file"):
+        return "spark_python"
+    if action.get("package_name") or action.get("entry_point"):
+        return "python_wheel"
+    if action.get("notebook_path"):
+        return "notebook"
+    return "UNRESOLVED"
+
+
 def build_databricks_detail(dags: dict) -> pd.DataFrame:
     """One row per Databricks task with action properties and raw parameters."""
     rows = []
@@ -72,6 +87,9 @@ def build_databricks_detail(dags: dict) -> pd.DataFrame:
                     "jar_path": action.get("jar"),
                     "notebook_path": action.get("notebook_path"),
                     "python_file": action.get("python_file"),
+                    "package_name": action.get("package_name"),
+                    "entry_point": action.get("entry_point"),
+                    "backend": _backend(task["operator"], action),
                     "is_dynamic": task.get("dynamic", False),
                     "parameters": json.dumps(params) if params else None,
                 }
