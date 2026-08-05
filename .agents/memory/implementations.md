@@ -68,9 +68,73 @@
 
 ---
 
+## [2026-08-03] DAG Extractor — Value-list `for` loops now resolve dynamic tasks
+**Context:** `ingestion_bluecore_daily` (and 51 other DAGs) generate tasks inside `for x in <value list>` loops — e.g. `for file_type in file_types_list:` where `file_types_list` comes from a Variable-JSON string via `.split(",")`, and `task_id = "..._{0}".format(filetype)` with `filetype = file_type.replace("*","")[:-1]`. These dynamic tasks and their edges were being dropped entirely.
+**Finding:** Extended `tools/dag_extractor.py` value-resolution + loop handling:
+  - `_resolve_call`: generalized `.format()` (any template incl. `"{0}"`, positional + kwargs), added `str.split`, `str.replace`, `str.strip/lstrip/rstrip`.
+  - `_resolve_value`: Subscript branch now handles `ast.Slice` (`x[:-1]`, `x[1:]`, `x[::2]`) in addition to index access.
+  - New `_resolve_iterable()`: strictly resolves a loop iterable to a concrete list of scalars (returns `_UNRESOLVED` unless every element is a resolved str/int/float/bool — prevents leaking raw source of unresolved elements).
+  - New Pattern 3 in `visit_For`: binds the loop var to each concrete value, binds loop-body assignments via new `_bind_loop_assignment()` (updates `_var_obj` for values, `_var_to_task`/`_callable_to_task` for operator instances), visits the body per element, and restores `_var_to_task` afterward. Existing Pattern 1 (`_task_lists` append accumulators) and Pattern 2 (`zip(...)`) are unchanged and take precedence.
+**Repo results:** total tasks 6731→6919 (+188), intra-DAG edges 7514→7706 (+192), inter-DAG edges 237→249 (+12, all legit `TriggerDagRunOperator` edges from `trigger_bimigration_au/eu` loops). 52 DAGs gained tasks; **0 DAGs lost tasks**, `databricks_jar_tasks` unchanged (1597), 0 errors, 0 unresolved. `ingestion_bluecore_daily` 19→40 tasks; visualizer renders 40 tasks / 59 edges cleanly (was incomplete).
+**Limitation:** Dynamic Databricks tasks whose `json=` is a user-defined function call (e.g. `pii_ingestion(...)`) capture the task + lineage but not the backend action detail (`main_class`/`jar`/`parameters` stay null) since user functions aren't executed.
+**Run:** `python tools/dag_extractor.py --dag-dir dags --var-dir variables --output tools/dag_lineage.json`
+
+---
+
 ## [2026-07-01] DAG Visualizer — Fixed `-o` flag (open in browser)
 **Context:** The `-o` flag was mapped to `--output` (filename argument), but since the tool always writes to `output/<dag_id>/<dag_id>.html`, this was confusing. Running `-o neighbours` silently consumed "neighbours" as a filename. Also, the info message went to stderr, causing PowerShell `NativeCommandError`.
 **Finding:** Changed `-o` to `--open` (boolean flag, opens the HTML in the default browser via `webbrowser.open()`). Custom output path remains as `--output` (long-form only). Info message now prints to stdout.
 **Impact:** `-o` now opens the generated file in the browser. `-o -n` = open with neighbors. `--output custom.html` for custom paths.
+
+---
+
+## [2026-08-04] DAG Extractor — Phase 2: repo-wide dynamic-task coverage (13 enhancements)
+**Context:** Follow-up to the Bluecore fix. Goal: “not miss even a single task” across all 566 DAGs. Drove the work with a temporary audit harness (`tools/_audit_drops.py`, now deleted) reporting hard drops + collapsed templates after each change.
+**Enhancements in `tools/dag_extractor.py`:**
+  - `ast.BinOp` (`_resolve_binop`): Add (str/num/list), Mod (`str %`), Mult, Sub/Div/FloorDiv/Pow — fixes concatenated/formatted task_ids.
+  - `_resolve_call` builtins: dict `.keys()/.values()/.items()`, `format()`, `len()`, `json.loads`/bare `loads()`, `str.join()`, and `os.path.split/basename/dirname/join/splitext`. **os.path block ordered BEFORE str.split** (shared `.split` attr).
+  - `isinstance(x, type|tuple)` via new `_resolve_type_arg` (maps list/dict/str/int/float/bool/tuple/set) + `ast.IfExp` ternary resolution — fixes `g if isinstance(g, list) else [g]`.
+  - Relaxed `_resolve_iterable`: accepts list/tuple of ANY concrete element (scalars OR dict/list/tuple) via `_is_concrete_element`; added `range()`, `enumerate()`, `zip()`.
+  - `visit_For` Pattern 3 generalized with `_target_names` + `_unpackable` — handles `for k, v in items` tuple-unpacking.
+  - Comprehension resolution (`_resolve_comprehension`) + comprehension VISITOR (`_visit_comprehension` on ListComp/SetComp/GeneratorExp/DictComp) — records operator-producing comprehensions like `[factory(task_id=e['id']) for e in cfg]`.
+  - Factory detection: Pass 0b `_collect_factories` scans module-level FunctionDefs for `return Operator(task_id=<param>, ...)`; `visit_Call` routes factory calls to `_record_factory_task` (resolves task_id from kwarg OR positional arg, records the REAL operator name).
+  - f-string resolution (`_resolve_joinedstr` on `ast.JoinedStr`) — KEY fix: collapsed templates resolve concretely once loop vars are bound.
+  - `_bind_loop_assignment` recurses into taken `if` branch + `with` bodies (nested-in-loop assignments).
+  - **`visit_FunctionDef`**: snapshots `_var_obj`, pre-binds resolvable function-local straight-line assignments, `generic_visit`, then restores (isolated scope). Fixes function-local config loops (e.g. `dbx_dom_global_daily`: `dom_table_groups = dom_json.get(...); for group in ...`).
+**Repo results:** total tasks 6919→7532 (+613), Databricks JAR tasks 1597→1614, intra-DAG edges 7706→8391 (+685), inter-DAG edges stable 249. Hard drops 90→7 (all factory-internal FALSE POSITIVES), collapsed templates 18→0. **0 DAGs lost tasks, 0 empty DAGs, 0 files with errors, 0 unresolved cross-refs, 0 bogus/leaked task_ids.** `dbx_dom_global_daily` now expands all 6 `dom_*_run` + 6 `store_execution_*` tasks (was 2 collapsed templates).
+**Verified factory call-site tasks captured:** adyen, zebra, plan_dbt, ImpactMdo, amperity (`amperity_ingestion_customer_360`), attentive, bluecore triggers.
+**Limitations:** 7 factory-definition-internal audit false positives (real tasks captured at call sites); user-function `json=` backend-action detail still null (task+lineage captured).
+**Run:** `python tools/dag_extractor.py --dag-dir dags --var-dir variables --output tools/dag_lineage.json`
+
+---
+
+## [2026-08-04] DAG Extractor — Phase 3: edge-integrity (dependency capture) + permanent audit
+**Context:** Node coverage was complete (7532 tasks) but the GRAPH was broken — many dynamic tasks were captured as nodes yet left disconnected. Added 5 edge-integrity fixes and a permanent audit tool.
+**Enhancements in `tools/dag_extractor.py`:**
+  - `_track_loop_appends(stmt)` — called per-iteration in visit_For Pattern 3 (after the body is visited, so `_var_to_task` is current); records `<list>.append(<operator>)` (recursing taken `if`/`with`) into `_task_lists` with concrete per-iteration task_ids. Fixes accumulators wired in a separate loop (E1: `dbx_dom_global_daily`).
+  - List-literal task lists — pre-pass now registers `X = [op1, op2, ...]` (all elements operator vars) into `_task_lists`, so `x >> X >> y` fans out. Fixes E2 (`export_databricks_fl_datashare`).
+  - `visit_Assign` + `_comprehension_task_ids` + `_elt_call_task_id` — registers `X = [factory(task_id=e['id']) for e in cfg]` into `_task_lists` by binding generator targets over resolved iterables and resolving each element's task_id (factory or direct operator). Fixes E3 (`dbt_process_allocation_zebra_daily`, `process_ImpactMdo_daily`, `ingestion_plan_dbt_daily`).
+  - Pattern 3 no-restore — operator variables assigned in a loop body keep their LAST-iteration task_id (Python scoping) instead of being restored, so `... >> task >> ...` written after the loop resolves to the real final task. Fixes E4 (`ingestion_store_live_daily`, `ingestion_online_ca_customers_daily`).
+  - Template guard — task_ids containing `{` are never added to `_task_lists` (no phantom template edges).
+**New tool `tools/audit_lineage.py`:** node+edge integrity audit. Checks phantom edges, dynamic orphans, brace edges, self-loops, empty multi-task DAGs, bogus task_ids; reports static orphans separately (DAG-source review). Exits non-zero on any hard failure. `--list-orphans` lists unwired-in-source tasks.
+**Repo results:** intra-DAG edges 8391→8463 (+72), phantom edges 24→0, dynamic orphans →0, brace/self-loop edges 0. Tasks unchanged 7532, Databricks JAR 1614, inter-DAG 249, 0 files with errors. `dbx_dom_global_daily` fully connected (32 edges, 0 orphans; visualizer 34 edges vs 16 before). `export_databricks_fl_datashare` 20 orphans→0.
+
+---
+
+## [2026-08-04] DAG Extractor — subscript-into-accumulator edge fix + Databricks main_class recovery + coverage audit
+**Context:** (1) `ingestion_product_online_ses_daily` rendered DISCONNECTED despite all tasks captured. (2) The prior "known limitation" — dynamic Databricks tasks whose `json=` is built by a user function had null `main_class`/`jar` — needed to be resolved for the Databricks→Snowflake migration (need each task's concrete backend action). (3) User asked for validation, full pattern-coverage assurance, and downstream-tool compatibility.
+**Finding / fixes in `tools/dag_extractor.py`:**
+  - **Subscript-accumulator edges** (3-part fix): idiom `start_list.append(op)` in a loop then `end_list[i-1] >> start_list[i]`, `create >> start_list[0]`, `end_list[len(end_list)-1] >> delete` was collapsing to phantoms. Fix: `_resolve_compare` handles `In`/`NotIn` (so `if i not in [0]:` evaluates, avoiding a spurious `end[-1]>>start[0]` at i=0); `_operand_to_ids` gained an `ast.Subscript` branch → `_subscript_task_id` (resolves `list[idx]` by temporarily binding every `_task_lists` name into `_var_obj`); `_prepopulate_loop_accumulators` runs a side-effect-free assign+append pre-pass so accumulator lists are FULLY populated before the loop body is visited. Result: +28 edges repo-wide (8463→8491), 6 edges recovered for the target DAG; sibling `ingestion_product_retail_bm_daily` also fixed.
+  - **main_class from user json-builders**: `_collect_json_builders` (uses `ast.walk` so it also finds functions nested inside indented blocks) records funcs returning a dict literal; `_resolve_json_builder_call` binds resolvable call args to params, resolves the returned dict, restores. `_resolve_call` routes any call whose name is a known builder through it — so builder results resolve inline (`json=get_x(...)`) AND when assigned then referenced (`cfg = create_spark_config(...)` … `json=cfg`). Recovers constant `main_class_name`, jar Variables, `python_file`, `package_name`/`entry_point`. Databricks JAR (main_class) tasks 1614→2264.
+  - **python_wheel_task support**: `_databricks_action`/`absorb_spec` now handle `python_wheel_task` (`package_name`, `entry_point`, `parameters`) in addition to `spark_jar_task`, `notebook_task`, `spark_python_task`. Cut SubmitRun tasks with NO action detail 356→1.
+  - **Detail guards**: `_is_class_name` (alnum + `._$` only) rejects leaked source templates for `main_class`; new `_clean_detail` strips whitespace and DROPS values containing `[](){}'"` (leaked unresolved sub-expressions) for `python_file`/`package_name`/`entry_point`/`notebook_path`. Removed a `dag_variables[step]['run_file']` leak and a trailing-`\r\n` path.
+**Final Databricks coverage audit (2974 tasks, only 3 operators repo-wide: SubmitRun / CreateCluster / TerminateCluster):** 2264 spark_jar (main_class), 315 python_wheel, 245 spark_python, 6 notebook, 142 cluster_lifecycle (create/terminate — no action BY DESIGN), 2 genuinely UNRESOLVED (runtime Variable-driven config the static parser cannot resolve: `ingestion_car_data_monthly`, `process_product_markdown_eu_weekly`). = 2830/2974 (95.2%) resolved to a concrete action.
+**Validation method:** cross-checked every resolved value verbatim against DAG source + the whole `variables/*.json` Variable store. Of ~3140 detail values, only 9 not found verbatim — all legitimately f-string-composed (`export_bi_extracts_reports_daily`: `f"com.footlocker.BIExtracts.apps.{main_class}"`). 0 fabricated, 0 leaked source.
+**Coverage assurance:** empirically enumerated — only the 3 operators above and task types spark_jar_task / spark_python_task / python_wheel_task (+ notebook via Variables) exist repo-wide; no RunNow / spark_submit / sql / dbt / pipeline / run_job variants. Coverage is evidence-based, not assumed.
+**Downstream compat:** `tools/export_dag_details.py` runs clean on the updated schema (566 DAGs, 2974 Databricks rows) — added a `_backend()` classifier + `backend`/`package_name`/`entry_point` columns to `databricks_tasks.xlsx`. Schema is additive; `dag_visualizer.py` unaffected.
+**Run:** `python tools/dag_extractor.py --dag-dir dags --var-dir variables --output tools/dag_lineage.json 2>$null` (exit 1 + SyntaxWarning from `export_market_planning_na_quarterly.py` is EXPECTED; report still writes).
+**Finding — 68 remaining static orphans are DAG-source bugs, not extractor misses:** defined-but-never-wired tasks, and the `store_ExecutionTime\n(chain)` missing-`>>` idiom parsed as a function call (~20 DAGs). Surfaced for owner review.
+**Docs:** `tools/DAG_LINEAGE_AUDIT.md` (shareable) updated with edge-loss patterns (E1–E4), edge-integrity fixes (14–18), and the validation runbook (§6 incl. `audit_lineage.py`).
+**Run:** `python tools/dag_extractor.py --dag-dir dags --var-dir variables --output tools/dag_lineage.json` then `python tools/audit_lineage.py` (expect `RESULT: PASS`).
 
 ---

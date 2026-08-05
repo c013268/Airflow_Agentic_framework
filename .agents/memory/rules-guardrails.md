@@ -47,4 +47,12 @@
 
 ---
 
+## [2026-08-04] Lineage extractor — never emit unvalidated backend-action detail
+**Rule:** When resolving Databricks action detail in `tools/dag_extractor.py`, never emit a value that hasn't passed a shape guard. `main_class` must pass `_is_class_name` (alnum + `._$`); `python_file`/`package_name`/`entry_point`/`notebook_path` must pass `_clean_detail` (no `[](){}'"`). If a value can't be statically resolved, leave it null → it surfaces as `backend=UNRESOLVED` in the export.
+**Reason:** The Databricks→Snowflake migration relies on this output being TRUTHFUL. A leaked source template (e.g. `dag_variables[step]['run_file']`) masquerading as a real path is worse than an honest gap.
+**Enforcement:** After any extractor change, regenerate and re-run the verifier (resolved values must match DAG source OR `variables/*.json` verbatim, modulo f-string composition); confirm `databricks_tasks.xlsx` has 0 garbage in main_class/path/name columns.
+
+---
+
 <!-- AI assistants: append new rules and guardrails above this line -->
+

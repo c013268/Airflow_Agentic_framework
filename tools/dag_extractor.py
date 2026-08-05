@@ -206,6 +206,11 @@ class FileLineageExtractor(ast.NodeVisitor):
         # module-level functions that return a dict literal (e.g. Databricks
         # `json=` payload builders): func_name -> ast.FunctionDef
         self._json_builders: dict[str, ast.FunctionDef] = {}
+        # When True, `_resolve_value` refuses to cache a list/dict that still
+        # contains an unresolved element (no unparse() fallback) — used during
+        # the assignment fixpoint so forward references (e.g. a value assigned
+        # later in a conditional block) are not frozen as leaked source text.
+        self._strict_resolve = False
 
     # -- public ------------------------------------------------------------- #
 
@@ -328,7 +333,12 @@ class FileLineageExtractor(ast.NodeVisitor):
                 assigns.append(n)
 
         # A few fixpoint passes to handle forward references between variables.
-        for _ in range(4):
+        # Strict mode: a container (list/dict) that still references an unresolved
+        # name is NOT cached, so it is re-resolved on a later pass once that name
+        # (often a value set in a conditional block) becomes available — instead
+        # of being frozen with the leaked source identifier.
+        self._strict_resolve = True
+        for _ in range(6):
             changed = False
             for node in assigns:
                 name = node.targets[0].id
@@ -365,6 +375,22 @@ class FileLineageExtractor(ast.NodeVisitor):
                                 self._callable_to_task[callable_kw.id] = tid
             if not changed:
                 break
+
+        # Final lenient pass: bind any names still unresolved after the strict
+        # fixpoint, accepting the best-effort unparse() fallback for genuinely
+        # unresolvable sub-expressions (e.g. runtime-only values).
+        self._strict_resolve = False
+        for node in assigns:
+            name = node.targets[0].id
+            if name not in self._var_obj:
+                value = self._resolve_value(node.value)
+                if value is not _UNRESOLVED:
+                    self._var_obj[name] = value
+        for name, branches in conditional_assigns.items():
+            if name not in self._var_obj:
+                resolved = self._resolve_conditional_branches(branches)
+                if resolved is not _UNRESOLVED:
+                    self._var_obj[name] = resolved
 
         # Track lists that accumulate task instances via .append() calls.
         # Pattern: some_list.append(var) where var is in _var_to_task
@@ -1379,7 +1405,7 @@ class FileLineageExtractor(ast.NodeVisitor):
                     spec.setdefault("entry_point", ep)
                 if pw.get("parameters") is not None:
                     spec.setdefault("parameters", pw.get("parameters"))
-            jar = _extract_jar(payload.get("libraries"))
+            jar = _clean_detail(_extract_jar(payload.get("libraries")))
             if jar is not None:
                 spec.setdefault("jar", jar)
 
@@ -1399,7 +1425,7 @@ class FileLineageExtractor(ast.NodeVisitor):
                 absorb_spec({key: self._resolve_value(kw)})
         libs = self._kwarg(node, "libraries")
         if libs is not None:
-            jar = _extract_jar(self._resolve_value(libs))
+            jar = _clean_detail(_extract_jar(self._resolve_value(libs)))
             if jar is not None:
                 spec.setdefault("jar", jar)
 
@@ -1614,16 +1640,24 @@ class FileLineageExtractor(ast.NodeVisitor):
             out = []
             for elt in node.elts:
                 v = self._resolve_value(elt)
-                out.append(v if v is not _UNRESOLVED else unparse(elt))
+                if v is _UNRESOLVED:
+                    if self._strict_resolve:
+                        return _UNRESOLVED
+                    v = unparse(elt)
+                out.append(v)
             return out
         if isinstance(node, ast.Dict):
             out: dict[Any, Any] = {}
             for k, v in zip(node.keys, node.values):
-                kk = self._resolve_value(k)
+                kk = self._resolve_value(k) if k is not None else _UNRESOLVED
                 if kk is _UNRESOLVED or not isinstance(kk, (str, int, float, bool)):
                     continue
                 vv = self._resolve_value(v)
-                out[kk] = vv if vv is not _UNRESOLVED else unparse(v)
+                if vv is _UNRESOLVED:
+                    if self._strict_resolve:
+                        return _UNRESOLVED
+                    vv = unparse(v)
+                out[kk] = vv
             return out
         if isinstance(node, ast.Subscript):
             base = self._resolve_value(node.value)

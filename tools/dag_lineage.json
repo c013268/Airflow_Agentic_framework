@@ -1,7 +1,7 @@
 {
   "summary": {
     "schema_version": "3.0",
-    "generated_at": "2026-08-04T08:56:21.021651+00:00",
+    "generated_at": "2026-08-04T11:55:36.588903+00:00",
     "dag_dir": "dags",
     "var_dir": "variables",
     "variables_loaded": 1974,
@@ -59037,8 +59037,8 @@
           "action": {
             "type": "databricks",
             "parameters": "json_dict.get('params')",
-            "jar": "'{}'.format(json_dict.get('jarpath'))",
-            "main_class": null
+            "main_class": null,
+            "jar": null
           },
           "dynamic": false,
           "is_cross_dag": false
@@ -59876,11 +59876,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Allocationtabledailyrefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "02"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.2.9.jar"
@@ -60730,11 +60730,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.AllocationtableopdailyrefreshGen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "02"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -61141,11 +61141,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Allocationtableweeklyrefresh_Gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "02"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.2.9.jar"
@@ -63275,11 +63275,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Allocationtabledailyrefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.2.9.jar"
@@ -64129,11 +64129,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.AllocationtableopdailyrefreshGen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -70911,11 +70911,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Calendartablerefresh_Gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -72256,11 +72256,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Cistablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -73985,11 +73985,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Currencytablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -75553,11 +75553,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.DeletedSkustablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -75737,11 +75737,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.DeletedSkustablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "0102"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -76855,11 +76855,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Employeetablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -77511,11 +77511,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Employeetablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -80181,11 +80181,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.FLEstimatetablerefresh_Gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "02"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -80547,11 +80547,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.FLEstimatetablerefresh_Gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -80913,11 +80913,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.FLEstimatetablerefresh_Gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -82137,11 +82137,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Gmstablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "02"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -82586,11 +82586,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Gmstablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -83016,11 +83016,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Gmstablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -92814,14 +92814,14 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Locatetablerefresh_Gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
-            "jar": "bim_snowflake_main"
+            "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.2.8.jar"
           },
           "dynamic": false,
           "is_cross_dag": false
@@ -102134,11 +102134,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Plantablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "02"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -102411,11 +102411,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Plantablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -102967,11 +102967,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Plantablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -103621,11 +103621,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Potablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "02"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -104156,11 +104156,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Potablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -105193,11 +105193,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Potablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -111574,11 +111574,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Promosalestablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "02"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -111919,11 +111919,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Promosalestablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -112403,11 +112403,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Promosalestablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -112742,11 +112742,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Receiptstablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "02"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -112936,11 +112936,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Receiptstablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -113282,11 +113282,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Receiptstablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -132216,11 +132216,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Rloctablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -134787,11 +134787,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Rtvtablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -142547,11 +142547,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Targettablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -143218,11 +143218,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Targettablerefresh_gen2",
             "parameters": [
               "azure",
-              "applicationPath_main",
-              "adlPrefix_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.4.0.jar"
@@ -144016,11 +144016,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Traffictablerefresh_gen2",
             "parameters": [
               "azure",
-              "application_path_main",
-              "adl_env_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "01"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.2.8.jar"
@@ -144453,11 +144453,11 @@
           "operator": "DatabricksSubmitRunOperator",
           "action": {
             "type": "databricks",
-            "main_class": "main_class",
+            "main_class": "com.footlocker.snowflake.apps.Traffictablerefresh_gen2",
             "parameters": [
               "azure",
-              "application_path_main",
-              "adl_env_main",
+              "nzdata",
+              "abfss://application@dap0prod0gen20datanpii.dfs.core.windows.net/",
               "03"
             ],
             "jar": "dbfs:/mnt/repo/bim-Snowflake-Transfer-2.2.8.jar"
